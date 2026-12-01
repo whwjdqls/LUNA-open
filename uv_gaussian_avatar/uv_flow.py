@@ -24,32 +24,43 @@ def wan_schedule(source, steps):
     return scheduler
 
 
-class FeatureCodec(nn.Module):
-    def __init__(self, protocol, cache):
+class NativeFeatureDecoder(nn.Module):
+    """Decode one unstandardized native UV state using the original Gaussian priors."""
+
+    def __init__(self, protocol, coarse_range=.135, fine_range=.015):
         super().__init__()
         self.layout = protocol.layout
         self.geometry = protocol.geometry
         self.register_buffer('base', protocol.base_log_scale)
+        self.coarse_range, self.fine_range = coarse_range, fine_range
+        self.cnn = NativeUVHead(1, self.layout.patch_size).cnn
+
+    def forward(self, features):
+        charts = []
+        with torch.autocast('cuda', dtype=torch.bfloat16, enabled=features.is_cuda):
+            for i, chart in enumerate(self.layout.islands):
+                lo, hi = self.layout.token_offsets[i:i+2]
+                grid = chart.scatter(features[None, lo:hi, :256])
+                charts.append(chart.gather(self.cnn(grid)))
+        raw = torch.cat(charts, dim=1)[0].float()
+        return activate(raw, self.base, token_offsets=self.coarse_range * features[:, 256:].tanh(),
+                        geometry=self.geometry, fine_range=self.fine_range)[0]
+
+
+class FeatureCodec(NativeFeatureDecoder):
+    def __init__(self, protocol, cache):
+        super().__init__(protocol)
         stats = torch.load(cache / 'normalization.pt', weights_only=True)
         if stats['count'] != len(protocol.data['train'].ids) or stats['source']['protocol_sha256'] != protocol.protocol_hash:
             raise ValueError('UV target normalization does not cover the training protocol')
         self.source = stats['source']['teacher_sha256']
         for name in ('mean', 'std'):
             self.register_buffer(name, stats[name])
-        self.cnn = NativeUVHead(1, self.layout.patch_size).cnn
         self.cnn.load_state_dict(torch.load(cache / 'decoder.pt', weights_only=True))
         self.requires_grad_(False)
 
     def forward(self, clean):
-        features = clean.float() * self.std + self.mean
-        charts = []
-        with torch.autocast('cuda', dtype=torch.bfloat16):
-            for i, chart in enumerate(self.layout.islands):
-                lo, hi = self.layout.token_offsets[i:i+2]
-                grid = chart.scatter(features[None, lo:hi, :256])
-                charts.append(chart.gather(self.cnn(grid)))
-        raw = torch.cat(charts, dim=1)[0].float()
-        return activate(raw, self.base, token_offsets=.135 * features[:, 256:].tanh(), geometry=self.geometry)[0]
+        return super().forward(clean.float() * self.std + self.mean)
 
 
 class WanImageEncoder:

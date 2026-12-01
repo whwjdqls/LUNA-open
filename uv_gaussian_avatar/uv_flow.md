@@ -2,6 +2,8 @@
 
 A reference portrait conditions a rectified-flow model over **1,253 native SMPL-X UV patches**. Sampling produces one canonical avatar with **265,936 Gaussians**. Target pose, subject shape, and camera calibration enter the rendering pipeline. A generated identity can be reused for new poses and views. [Architecture diagram and checkpoint notes in Notion](https://app.notion.com/p/binne/Diffusion-identity-encoder-429d2a44f44b80ec8327de97a959b895)
 
+The separate [end-to-end rendering experiment](render_diffusion.md) jointly trains the full transformer and a fresh Gaussian decoder through a four-step Euler trajectory.
+
 ## Full Wan architecture
 
 | Stage | Shape per outfit | Operation |

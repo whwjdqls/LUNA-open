@@ -116,13 +116,19 @@ def make_panel(destination, outfit, meta, reference, atlas, fields, observations
     uv = atlas.to_map(fields['rgb'])
     uv[~atlas.valid] = .85
     camera, stamp = reference['observation']
+    sampler = meta.get('panel_sampler', '50 steps from noise')
+    ref_label = f'Reference cam {camera} · frame {stamp}'
+    title = f'{meta["variant"]} UV flow · step {meta["step"]:,} · outfit {outfit}'
+    if 'panel_sampler' in meta:
+        ref_label = f'Ref {camera} · frame {stamp}'
+        title = f'Wan Euler · step {meta["step"]:,} · outfit {outfit}'
     gallery = panel([
-        [(f'Reference cam {camera} · frame {stamp}', rgb8(reference['body'].permute(1, 2, 0))),
+        [(ref_label, rgb8(reference['body'].permute(1, 2, 0))),
          ('Generated UV RGB', rgb8(uv))],
         [(f'Capture {c}', rgb8(t)) for (c, _), t in zip(observations, gt)],
         [(f'Render {c}', rgb8(t)) for (c, _), t in zip(observations, rgb)]],
-        title=f'{meta["variant"]} UV flow · step {meta["step"]:,} · outfit {outfit}',
-        subtitle=f'1 reference · target frame {observations[0][1]} · 50 steps from noise',
+        title=title,
+        subtitle=f'1 reference · target frame {observations[0][1]} · {sampler}',
         thumbnail=(195, 245))
     gallery.save(destination)
 
@@ -159,7 +165,7 @@ def score_outfit(protocol, reference, selection, outfit, fields, meta, panel_pat
                                  time=frame_time, sources=views_i[j]['sources'],
                                  metrics={k: v[j] for k, v in values.items()}))
     return dict(step=meta['step'], outfit=outfit, evaluation_id=meta['evaluation_id'],
-                reference=selection['references'][0], observations=selection['targets'], seed=SEED,
+                reference=selection['references'][0], observations=selection['targets'], seed=meta.get('seed', SEED),
                 first_pose_metrics=first, first_pose_observations=groups[stamps[0]],
                 metrics=aggregate_records(rows)['mean_over_scenes'], frames=rows)
 

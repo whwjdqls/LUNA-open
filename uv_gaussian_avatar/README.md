@@ -1,5 +1,9 @@
 # SMPL-X UV Gaussian fitting
 
+The [native UV flow experiment](uv_flow.md) generates a canonical avatar from
+one image with 50 denoising steps. Its run guide covers full Wan fine-tuning,
+LoRA, the scratch baseline, decoder provenance, and matched validation.
+
 This experiment fits a single shared canonical Gaussian avatar to a calibrated
 multiview video. Each valid UV texel identifies a triangle and barycentric
 weights on SMPL-X. The corresponding Gaussian stores a center offset in metres,

@@ -30,7 +30,7 @@ def dense_attention(q, k, v, *, k_lens=None, window_size=(-1, -1)):
     return result.transpose(1, 2).contiguous().to(dtype)
 
 
-def load_wan(source, checkpoints, dependencies=None):
+def wan_modules(source, dependencies=None):
     if dependencies is not None:
         sys.path.append(str(dependencies))
     # Load only the upstream transformer and VAE, independent of movie and
@@ -45,6 +45,11 @@ def load_wan(source, checkpoints, dependencies=None):
     vae_module = importlib.import_module('_wan_uv.modules.vae2_2')
     module.flash_attention = dense_attention
     install_explicit_rope(module)
+    return module, vae_module
+
+
+def load_wan(source, checkpoints, dependencies=None):
+    module, vae_module = wan_modules(source, dependencies)
     transformer = load_transformer_weights(module, checkpoints)
     if transformer.model_type != 'ti2v' or transformer.in_dim != 48:
         raise ValueError('Expected the Wan2.2 TI2V checkpoint with 48 VAE channels')
@@ -268,9 +273,8 @@ class WanUVAvatar(nn.Module):
             raise RuntimeError(f'Unexpected Wan VAE image shape {tuple(latent.shape)}')
         return latent
 
-    def forward(self, latent, *, return_aux=False):
-        single = latent.ndim == 4
-        if single:
+    def transform_tokens(self, latent):
+        if latent.ndim == 4:
             latent = latent.unsqueeze(0)
         backbone = self.backbone
         n = self.image_side**2
@@ -302,7 +306,12 @@ class WanUVAvatar(nn.Module):
         with torch.autocast('cuda', dtype=torch.bfloat16, enabled=latent.is_cuda):
             for block in backbone.blocks:
                 x = block(x, modulation, lengths, grids, freqs, context, None)
-            tokens = backbone.head.norm(x[:, n:])
+            return backbone.head.norm(x[:, n:])
+
+    def forward(self, latent, *, return_aux=False):
+        single = latent.ndim == 4
+        tokens = self.transform_tokens(latent)
+        with torch.autocast('cuda', dtype=torch.bfloat16, enabled=latent.is_cuda):
             raw = (self.head(tokens, self.native_layout) if self.native_layout is not None
                    else self.head(tokens, self.side, self.atlas))
         token_offsets = None

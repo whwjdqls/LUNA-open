@@ -1,0 +1,96 @@
+{
+  "dataset": "MVHumanNet++ capture protocol",
+  "training_outfits": 5992,
+  "targets": {
+    "teacher_sha256": "e216e0524044ccfed7047a64e254866d0bec5c7c9bba9980883b3fd12d075cda",
+    "teacher_step": 14000,
+    "protocol_sha256": "61e4f8ed7335e228aaee6ef97bbbef8d09a6ceecff0cfc831e67eb7a0b73929a",
+    "gaussians": 265936,
+    "patches": 1253,
+    "features": 259,
+    "selector": "fixed-front-v1",
+    "outfits": 5992
+  },
+  "geometry": {
+    "gaussians": 265936,
+    "native_island_patches": 1253,
+    "patch_texels": [
+      16,
+      16
+    ]
+  },
+  "features": {
+    "cnn_input": 256,
+    "coarse_offset_preactivations": 3,
+    "normalization": "training-outfit channel statistics",
+    "decoder": "fixed unregularized step-14000 decoder"
+  },
+  "training": {
+    "noise": "independent normal; linear flow interpolation",
+    "velocity_target": "noise minus standardized clean features",
+    "train_time": "uniform indices of 1000-point Wan UniPC schedule, shift 5",
+    "image_timestep": 0,
+    "inference": "50-step Wan UniPC from pure Gaussian noise",
+    "conditioning": "single portrait",
+    "rendered_target_views_per_outfit": 16,
+    "optimizer": "fused FP32 AdamW",
+    "lr_max": 4e-05,
+    "warmup_updates": 3000,
+    "updates": 20000,
+    "weight_decay": 0.0005,
+    "betas": [
+      0.9,
+      0.95
+    ],
+    "clip_grad_norm": 0.1,
+    "loss_weights": {
+      "velocity_mse": 1,
+      "masked_rgb_l1": 0.8,
+      "vgg_lpips": 1,
+      "one_minus_ssim": 0.2,
+      "alpha_l1": 0.5
+    },
+    "canonical_regularizers": {}
+  },
+  "variants": {
+    "lora": {
+      "rank": 8,
+      "batch_per_gpu": 4
+    },
+    "scratch": {
+      "layers": 20,
+      "width": 1024,
+      "heads": 16,
+      "ffn": 4096,
+      "condition": "frozen released LHM-500M DINOv2-L fusion encoder",
+      "batch_per_gpu": 4
+    },
+    "full-b4": {
+      "variant": "full",
+      "world_size": 1,
+      "batch_per_gpu": 4,
+      "parent_step": 200,
+      "parent_world_size": 2,
+      "parent_batch_per_gpu": 70
+    }
+  },
+  "validation": {
+    "reference_count": 1,
+    "inference_steps": 50,
+    "seed": 331,
+    "outfits": 666,
+    "poses_per_outfit": 3,
+    "cameras": [
+      2,
+      6,
+      10,
+      14
+    ],
+    "qualitative_outfits": [
+      "100850",
+      "100856",
+      "100857",
+      "100870"
+    ]
+  }
+}

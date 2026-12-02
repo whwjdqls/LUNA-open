@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import redirect_stdout
+from itertools import islice
 import json
 import os
 from pathlib import Path
@@ -98,7 +99,8 @@ class PersonDetector:
         return boxes.xyxy[selected : selected + 1].detach().cpu().numpy()
 
 
-def fit(capture, frame, model, estimator, nv, layer, steps, detector=None):
+def fit(capture, frame, model, estimator, nv, layer, steps, detector=None, view_batch_size=1):
+    from sam_views import estimate_views, SAM_FIELDS
     from world_root import world_init
     from upstream.torch_fn import reproject_multiview
     from upstream.visibility_local import compute_keypoint_visibility_raycast_gpu
@@ -112,52 +114,40 @@ def fit(capture, frame, model, estimator, nv, layer, steps, detector=None):
         [],
         [],
     )
-    needed = (
-        "pred_vertices",
-        "pred_cam_t",
-        "pred_keypoints_3d",
-        "pred_keypoints_2d",
-        "body_pose_params",
-        "global_rot",
-        "hand_pose_params",
-        "scale_params",
-        "shape_params",
-    )
     boxes, box_sources = [], []
 
-    def observe(camera, view, source):
-        if view is None:
-            return
-        rgb, bbox, K, E = view
-        K, E = gpu(K), gpu(E)
-        with torch.no_grad():
-            (prediction,) = estimator.process_one_image(
-                rgb, bboxes=bbox, cam_int=K[None], inference_type="full"
-            )
-            a = {k: gpu(prediction[k]).unsqueeze(0) for k in needed}
-            joints = a["pred_keypoints_3d"] + a["pred_cam_t"][:, None]
-            vertices = a["pred_vertices"] + a["pred_cam_t"][:, None]
-            p, diag = world_init(layer, nv.extract_mhr_inputs(a), joints, E.inverse())
-            occ = compute_keypoint_visibility_raycast_gpu(
-                joints, vertices, layer.faces, K, torch.eye(4, device=K.device), rgb.shape[1::-1]
-            )
-            params.append(p)
-            camera_ids.append(camera)
-            boxes.append(bbox[0])
-            box_sources.append(source)
-            root_errors.append(diag["after_max_m"])
-            cameras.append(E)
-            intrinsics.append(K)
-            targets.append(a["pred_keypoints_2d"])
-            visibility.append(0.3 + 0.7 * occ)
+    @torch.no_grad()
+    def observe_group(observations):
+        usable = (entry for entry in observations if entry[1] is not None)
+        while group := list(islice(usable, view_batch_size)):
+            predictions = estimate_views(estimator, [view for _, view, _ in group])
+            for (camera, (rgb, bbox, K, E), source), prediction in zip(
+                group, predictions, strict=True
+            ):
+                record(camera, rgb.shape[1::-1], bbox, gpu(K), gpu(E), source, prediction)
+
+    def record(camera, image_size, bbox, K, E, source, prediction):
+        a = {k: gpu(prediction[k]).unsqueeze(0) for k in SAM_FIELDS}
+        joints = a["pred_keypoints_3d"] + a["pred_cam_t"][:, None]
+        vertices = a["pred_vertices"] + a["pred_cam_t"][:, None]
+        p, diag = world_init(layer, nv.extract_mhr_inputs(a), joints, E.inverse())
+        occ = compute_keypoint_visibility_raycast_gpu(
+            joints, vertices, layer.faces, K, torch.eye(4, device=K.device), image_size
+        )
+        params.append(p)
+        camera_ids.append(camera)
+        boxes.append(bbox[0])
+        box_sources.append(source)
+        root_errors.append(diag["after_max_m"])
+        cameras.append(E)
+        intrinsics.append(K)
+        targets.append(a["pred_keypoints_2d"])
+        visibility.append(0.3 + 0.7 * occ)
 
     available = sorted(capture.frames[frame])
-    without_mask = []
-    for camera in available:
-        if capture.has_mask(frame, camera):
-            observe(camera, capture.view(frame, camera), "mask")
-        else:
-            without_mask.append(camera)
+    masked = [camera for camera in available if capture.has_mask(frame, camera)]
+    without_mask = [camera for camera in available if camera not in masked]
+    observe_group((camera, capture.view(frame, camera), "mask") for camera in masked)
     if without_mask and len(params) < 2:
         detector = detector or PersonDetector(None)
         # Start around the rig; try the other observations if a detection is missing.
@@ -165,13 +155,15 @@ def fit(capture, frame, model, estimator, nv, layer, steps, detector=None):
             0, len(without_mask), min(4, len(without_mask)), endpoint=False, dtype=int
         )
         preferred = [without_mask[i] for i in seed_indices]
+        seeds = []
         for camera in preferred + [c for c in without_mask if c not in preferred]:
             rgb, _, K, E = capture.pixels(frame, camera)
             box = detector.box(rgb)
             if box is not None:
-                observe(camera, (rgb, box, K, E), "detector")
-            if len(params) >= 4:
+                seeds.append((camera, (rgb, box, K, E), "detector"))
+            if len(params) + len(seeds) >= 4:
                 break
+        observe_group(seeds)
         without_mask = [c for c in without_mask if c not in camera_ids]
     if without_mask and len(params) >= 2:
         # Estimate the prompt using only simultaneous calibrated observations.
@@ -179,8 +171,10 @@ def fit(capture, frame, model, estimator, nv, layer, steps, detector=None):
         with torch.no_grad():
             seed = nv.build_robust_initial_mhr_inputs(layer, nv.average_mhr_inputs(params), params)
             world_vertices = layer(seed)["pred_vertices"][0].cpu().numpy()
-        for camera in without_mask:
-            observe(camera, capture.view(frame, camera, world_vertices), "projected")
+        observe_group(
+            (camera, capture.view(frame, camera, world_vertices), "projected")
+            for camera in without_mask
+        )
     if len(cameras) < 2:
         raise ValueError("Fewer than two usable camera views")
     E, K, target, weight = map(torch.stack, (cameras, intrinsics, targets, visibility))
@@ -235,6 +229,7 @@ def fit(capture, frame, model, estimator, nv, layer, steps, detector=None):
         is_factorized=1,
         iterations=steps,
         schema_version=1,
+        view_batch_size=view_batch_size,
     )
 
 
@@ -262,8 +257,14 @@ def main():
         type=Path,
         help="Optional local YOLO weights for captures without mattes",
     )
+    parser.add_argument(
+        "--view-batch-size",
+        type=int,
+        default=1,
+        help="Number of independent camera crops per SAM batch",
+    )
     args = parser.parse_args()
-    if not (0 <= args.shard < args.shards and args.iterations > 0):
+    if not (0 <= args.shard < args.shards and args.iterations > 0 and args.view_batch_size > 0):
         parser.error("Invalid shard or iteration count")
     sys.path.insert(0, str(args.fitter.resolve()))
     import nvidia_core as nv
@@ -321,6 +322,7 @@ def main():
                                 layer,
                                 args.iterations,
                                 detector,
+                                args.view_batch_size,
                             )
                         save(path, data)
                         consecutive_errors = 0

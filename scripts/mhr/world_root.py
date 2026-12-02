@@ -1,9 +1,49 @@
+"""Closed-form camera-to-world conversion for MHR's extrinsic XYZ root angles."""
+
 import torch
 import nvidia_core as nv
+from pytorch3d.transforms import euler_angles_to_matrix
 
 
 @torch.no_grad()
 def world_init(layer, src, k3, c2w):
+    """Move an extrinsic XYZ MHR root into world coordinates and verify physical joint alignment."""
+    flip = src["global_rot"].new_tensor([1.0, -1.0, -1.0])
+    angles = src["global_rot"]
+    # The released MHR rig applies Rz(yaw) @ Ry(pitch) @ Rx(roll).
+    current = euler_angles_to_matrix(angles.flip(-1), "ZYX")
+    world_rotation = (flip[:, None] * c2w[:3, :3] * flip) @ current
+    r = world_rotation
+    horizontal = torch.hypot(r[..., 0, 0], r[..., 1, 0])
+    gimbal = horizontal < 1.0e-6
+    pitch = torch.atan2(-r[..., 2, 0], horizontal)
+    roll = torch.where(gimbal, torch.zeros_like(pitch), torch.atan2(r[..., 2, 1], r[..., 2, 2]))
+    yaw = torch.where(
+        gimbal, torch.atan2(-r[..., 0, 1], r[..., 1, 1]), torch.atan2(r[..., 1, 0], r[..., 0, 0])
+    )
+    result = dict(
+        src,
+        global_rot=torch.stack((roll, pitch, yaw), -1),
+        global_trans=torch.zeros_like(src["global_trans"]),
+    )
+    camera_joints = layer(src, keypoints_only=True)["pred_keypoints_3d"]
+    target = nv.transform_points_camera_to_world(camera_joints, c2w)
+    rotated = layer(result, keypoints_only=True)["pred_keypoints_3d"]
+    result["global_trans"] = (target - rotated).mean(1) * flip
+    joints = layer(result, keypoints_only=True)["pred_keypoints_3d"]
+    residual = (joints - target).norm(dim=-1)
+    maximum = float(residual.max())
+    if not 0 <= maximum <= 5e-5:
+        return _iterative_world_init(layer, src, k3, c2w)
+    return result, dict(
+        camera_reported_max_m=float((camera_joints - k3).norm(dim=-1).max()),
+        after_mean_m=float(residual.mean()),
+        after_max_m=maximum,
+    )
+
+
+@torch.no_grad()
+def _iterative_world_init(layer, src, k3, c2w):
     def pred(p):
         return layer(p, keypoints_only=True)["pred_keypoints_3d"]
 
@@ -63,6 +103,6 @@ def world_init(layer, src, k3, c2w):
         "after_mean_m": err.mean().item(),
         "after_max_m": err.max().item(),
     }
-    if diag["after_max_m"] > 0.002:
+    if not 0 <= diag["after_max_m"] <= 0.002:
         raise ValueError(diag)
     return p, diag

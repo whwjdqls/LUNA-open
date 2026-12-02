@@ -35,7 +35,28 @@ The camera-to-world initialization composes the dataset rotation with the MHR ro
 | `cam_rot`, `pred_cam_t` | V×3×3, V×3 | Root-free mesh to each camera, in metres |
 | `factorized_vertex_max_m` | scalar | Maximum vertex replay error against the full fitted rig |
 
-For an ARG-Avatar camera record use the shared `mhr_model_params`, `shape`, `hand` and `scale` arrays, the matching camera row of `cam_rot` and `pred_cam_t`, and the saved `has_pose` and `is_factorized` flags. The MHR layer returns centimetres. To reproduce the world-space mesh, evaluate the MHR rig using the root-free parameters, shape and 72 zeros for expression, convert to metres, flip the Y and Z axes, then apply `world_rot` and `world_trans`. Every saved frame passes a maximum replay-error threshold of 0.1 mm.
+The MHR layer returns centimetres. To reproduce the world-space mesh, evaluate the MHR rig using the root-free parameters, shape and 72 zeros for expression, convert to metres, flip the Y and Z axes, then apply `world_rot` and `world_trans`. Every saved frame passes a maximum replay-error threshold of 0.1 mm.
+
+### Supply poses to ARG-Avatar
+
+`camera_pose` returns the fitted geometry as CPU tensors for one physical camera ID. It works with both early and current frame records. ARG's dataset reader recognizes a factorized pose when both `cam_rot` and `cam_trans` exist. Its renderer adds `cam_trans` to `pred_cam_t`. Our latter field already contains the full camera-space translation, so the adapter supplies a zero residual and the neutral 72-channel expression used during fitting.
+
+```python
+import numpy as np
+from scripts.mhr.arg_pose import camera_pose
+
+with np.load(frame_path, allow_pickle=False) as fit:
+    pose = camera_pose(fit, camera_id)
+
+# In ARG's standard raw per-view cache, keep the image crop and SAM observations.
+raw_camera_record.update(pose)
+
+# Or fill one slot of the input_pose_dic allocated by ARG's build_subject_batch.
+for key, value in pose.items():
+    batch["input_pose_dic"][key][batch_index, view_index] = value
+```
+
+The frame NPZ stores the shared fit once across cameras. The stock `sam3db.pth` loader also reads per-image preprocessing tensors and SAM observations from the raw camera record. Supply those from the corresponding source image when using that loader.
 
 ## Independent replay
 

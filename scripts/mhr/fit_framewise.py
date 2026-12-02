@@ -287,6 +287,7 @@ def fit_frames(
     view_batch_size=1,
     view_batch_min_cameras=1,
     view_batch_masked_camera_count=None,
+    graph_solver=None,
 ):
     problems = []
     for frame in frames:
@@ -296,8 +297,14 @@ def fit_frames(
             and all(capture.has_mask(frame, camera) for camera in cameras)
         )
         camera_batch = view_batch_size if batch_views else 1
-        problems.append(prepare_frame(capture, frame, estimator, nv, layer, detector, camera_batch))
-    states = solve_frames(problems, nv, layer, steps)
+        problem = prepare_frame(capture, frame, estimator, nv, layer, detector, camera_batch)
+        if graph_solver is not None:
+            problem.metadata["cuda_graph_solver"] = True
+        problems.append(problem)
+    if graph_solver is None:
+        states = solve_frames(problems, nv, layer, steps)
+    else:
+        states = graph_solver(problems, steps)
     return [
         finish_frame(p, state, model, layer, steps, len(problems))
         for p, state in zip(problems, states, strict=True)
@@ -388,6 +395,11 @@ def main():
     parser.add_argument("--limit-per-capture", type=int)
     parser.add_argument("--iterations", type=int, default=200)
     parser.add_argument(
+        "--cuda-graph-solver",
+        action="store_true",
+        help="Replay the independent MHR fitting loss and backward pass with a CUDA graph",
+    )
+    parser.add_argument(
         "--cache-hand-layout",
         action="store_true",
         help="Reuse fixed hand rotation channel indices across independent MHR fitting iterations",
@@ -441,6 +453,11 @@ def main():
     model.eval().requires_grad_(False)
     estimator = SAM3DBodyEstimator(model, cfg)
     layer = nv.MHRLayer(NeutralFace(model.head_pose, args.cache_hand_layout))
+    graph_solver = None
+    if args.cuda_graph_solver:
+        from graph_solver import GraphSolver
+
+        graph_solver = GraphSolver(nv, NeutralFace(model.head_pose, cache_hand_layout=True))
     detector = PersonDetector(args.person_detector)
     failures = 0
     consecutive_errors = 0
@@ -469,6 +486,7 @@ def main():
                     view_batch_size=args.view_batch_size,
                     view_batch_min_cameras=args.view_batch_min_cameras,
                     view_batch_masked_camera_count=args.view_batch_masked_camera_count,
+                    graph_solver=graph_solver,
                 )
                 for frame, saved in fit_to_storage(pending, args.frame_batch_size, run_fit):
                     if saved:

@@ -34,6 +34,20 @@ During optimization, the adapter switches the ZYX pitch calculation to `atan2(-R
 
 Use `--view-batch-size 4 --view-batch-min-cameras 47 --view-batch-masked-camera-count 16` to also batch fully masked 16-camera timestamps. On 12 DNA-Rendering frames from four takes, fitting time on a shared B200 averaged 22.91 seconds with single-camera passes and 15.29 seconds with four-camera passes. All 16 cameras contributed in both cases. Mean bidirectional distance to the official SMPL-X surfaces was 15.203 and 15.195 mm, respectively. Mean silhouette IoU across 192 camera-frame pairs was 0.81087 and 0.81095. These measurements cover masked 16-camera rigs.
 
+Use `--cuda-graph-solver` with the released TorchScript MHR rig on CUDA to accelerate the 200-step optimizer. Each solver batch captures the forward and backward pass of the multiview reprojection loss and runs Adam with fresh parameters and moments. Timestamps may have different numbers of cameras. The capture uses the rig's fixed pose-corrective weights in dense form, creates its rotation workspace on the GPU and reuses hand and body channel indices. SAM inference, visibility, final packing and replay still use the original model. Each saved frame from this path has `cuda_graph_solver=True`. `cached_hand_layout` continues to describe the fitting layer used during initialization and final checks.
+
+With fixed SAM observations on a B200, five solver comparisons included batches of one, two and four timestamps with 4–60 cameras. The median optimizer speedup was 4.97× including graph setup. The largest vertex difference after 200 updates was below 0.015 mm. End-to-end time also includes image loading and SAM inference.
+
+A second comparison repeated the complete fit from the original images on four frames from one take per dataset. The table reports elapsed seconds per frame on a shared B200. Mask IoU compares each fitted mesh with the captured silhouette in every camera.
+
+| Dataset | Cameras per frame | Original seconds | CUDA graph seconds | Original mean IoU | CUDA graph mean IoU |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4D-DRESS | 4 | 8.95 | 6.82 | 0.69968 | 0.69971 |
+| MVHumanNet++ | 16 | 12.82 | 11.42 | 0.85426 | 0.85426 |
+| DNA-Rendering | 16 | 21.63 | 14.43 | 0.75072 | 0.75073 |
+
+Across these 12 frames, the largest change in a frame's mean silhouette IoU was 0.00010. The largest mean displacement between corresponding meshes was 0.213 mm, and the largest displacement of an individual vertex was 3.01 mm or less. The end-to-end test covered fully masked camera rigs.
+
 | NPZ field | Shape | Meaning |
 | --- | --- | --- |
 | `mhr_model_params`, `full_model_params` | 204 each | Native pose vector with its first six root entries zeroed, and the fitted vector with root |

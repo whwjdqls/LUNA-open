@@ -56,7 +56,17 @@ class Capture(ExitStack):
             self.children.append(child)
             for frame, observations in child.frames.items():
                 for camera in observations:
-                    self.frames[frame].setdefault(camera, child)
+                    existing = self.frames[frame].get(camera)
+                    if existing is None or (
+                        child.has_mask(frame, camera) and not existing.has_mask(frame, camera)
+                    ):
+                        self.frames[frame][camera] = child
+
+    def has_mask(self, frame, camera):
+        observation = self.frames[frame][camera]
+        if self.kind == "union":
+            return observation.has_mask(frame, camera)
+        return observation[1] is not None
 
     def open_mvh(self):
         for calibration in sorted(self.root.glob("cameras/cam_*/camera.npz")):
@@ -64,12 +74,11 @@ class Capture(ExitStack):
             camera = int(name.split("_")[-1])
             with np.load(calibration) as c:
                 self.calibration[camera] = c["intrinsic"], c["extrinsic"], None
-            masks = self.root / "masks" / name
+            masks = {p.stem: p for p in (self.root / "masks" / name).glob("*.png")}
             for image in (self.root / "images" / name).glob("*.jpg"):
-                mask = masks / (image.stem + ".png")
-                if mask.is_file():
-                    frame = int(image.stem) if image.stem.isdecimal() else image.stem
-                    self.frames[frame][camera] = image, mask
+                mask = masks.get(image.stem)
+                frame = int(image.stem) if image.stem.isdecimal() else image.stem
+                self.frames[frame][camera] = image, mask
 
     def open_dress(self):
         with (self.root / "cameras.pkl").open("rb") as file:
@@ -80,8 +89,7 @@ class Capture(ExitStack):
             for image in (self.root / name / "images").glob("capture-f*.png"):
                 stem = image.stem.split("-f")[-1]
                 mask = self.root / name / "masks" / ("mask-f" + stem + ".png")
-                if mask.is_file():
-                    self.frames[int(stem)][camera] = image, mask
+                self.frames[int(stem)][camera] = image, mask if mask.is_file() else None
 
     def open_dress_zip(self):
         self.archive = self.enter_context(ZipFile(self.root))
@@ -93,8 +101,11 @@ class Capture(ExitStack):
             if "/images/" in item:
                 cam, _, filename = item.split("/")
                 mask = item.replace("/images/", "/masks/")
-                if mask in entries and int(cam) in self.calibration:
-                    self.frames[int(Path(filename).stem)][int(cam)] = item, mask
+                if int(cam) in self.calibration:
+                    self.frames[int(Path(filename).stem)][int(cam)] = (
+                        item,
+                        mask if mask in entries else None,
+                    )
 
     def open_dna(self):
         self.rgb = self.enter_context(h5py.File(self.root, "r"))
@@ -111,7 +122,7 @@ class Capture(ExitStack):
         masks = id_map(self.ann.get("Mask", {}))
         for group in ("Camera_5mp", "Camera_12mp"):
             for cam, name in id_map(self.rgb.get(group, {})).items():
-                if (cam not in masks and cam not in packed_masks) or cam not in calibrations:
+                if cam not in calibrations:
                     continue
                 if (group == "Camera_12mp") != (cam >= 48):
                     raise ValueError(f"Ambiguous global camera ID {group}/{name}")
@@ -127,29 +138,33 @@ class Capture(ExitStack):
                     mattes = self.ann["Mask"][masks[cam]]["mask"]
                     routes.update((f, mattes.name + "/" + k) for f, k in id_map(mattes).items())
                 for frame, image_key in id_map(colors).items():
-                    if frame in routes:
-                        self.frames[frame][cam] = colors.name + "/" + image_key, routes[frame]
+                    self.frames[frame][cam] = colors.name + "/" + image_key, routes.get(frame)
 
-    def view(self, frame, camera):
+    def pixels(self, frame, camera):
+        """Return source RGB, matte and calibrated cameras on the same rectified canvas."""
         if self.kind == "union":
-            return self.frames[frame][camera].view(frame, camera)
+            return self.frames[frame][camera].pixels(frame, camera)
         image, mask = self.frames[frame][camera]
         if self.kind == "dna":
             image = decode(self.rgb[image][()], cv2.IMREAD_COLOR)
-            if mask.startswith("/"):
+            if mask is not None and mask.startswith("/"):
                 mask = decode(self.ann[mask][()], cv2.IMREAD_GRAYSCALE)
-            else:
+            elif mask is not None:
                 cropped = decode(self.archive.read(mask), cv2.IMREAD_GRAYSCALE)
                 x0, y0, x1, y1 = self.crops[f"{camera:02d}"]["bbox"]
                 mask = np.zeros(image.shape[:2], dtype=np.uint8)
                 mask[y0 : y1 + 1, x0 : x1 + 1] = cropped
         elif self.kind == "dress_zip":
             image = decode(self.archive.read(image), cv2.IMREAD_COLOR)
-            mask = decode(self.archive.read(mask), cv2.IMREAD_GRAYSCALE)
+            if mask is not None:
+                mask = decode(self.archive.read(mask), cv2.IMREAD_GRAYSCALE)
         else:
             image = cv2.imread(str(image), cv2.IMREAD_COLOR)
-            mask = cv2.imread(str(mask), cv2.IMREAD_GRAYSCALE)
-        if image is None or mask is None or image.shape[:2] != mask.shape:
+            if mask is not None:
+                mask = cv2.imread(str(mask), cv2.IMREAD_GRAYSCALE)
+                if mask is None:
+                    raise ValueError("Undecodable foreground mask")
+        if image is None or (mask is not None and image.shape[:2] != mask.shape):
             raise ValueError(f"Invalid input for {self.row['key']}/{frame}/{camera}")
         K, extrinsics, distortion = self.calibration[camera]
         K = np.asarray(K, np.float64)
@@ -160,12 +175,40 @@ class Capture(ExitStack):
         ):
             raise ValueError("Invalid camera calibration")
         if distortion is not None and np.any(distortion):
-            h, w = mask.shape
+            h, w = image.shape[:2]
             x, y = cv2.initUndistortRectifyMap(K, distortion, None, K, (w, h), cv2.CV_16SC2)
             image = cv2.remap(image, x, y, cv2.INTER_LINEAR)
-            mask = cv2.remap(mask, x, y, cv2.INTER_NEAREST)
+            if mask is not None:
+                mask = cv2.remap(mask, x, y, cv2.INTER_NEAREST)
+        return cv2.cvtColor(image, cv2.COLOR_BGR2RGB), mask, K, E
+
+    def view(self, frame, camera, world_vertices=None):
+        image, mask, K, E = self.pixels(frame, camera)
+        if mask is None:
+            if world_vertices is None:
+                raise ValueError(f"Missing person box for {frame}/{camera}")
+            box = projected_box(world_vertices, K, E, image.shape[:2])
+            if box is None:
+                return None
+            return image, box, K, E
         box = cv2.boundingRect((mask >= 128).astype(np.uint8))
         x, y, w, h = box
         if min(w, h) < 2:
             return None
-        return cv2.cvtColor(image, cv2.COLOR_BGR2RGB), np.float32([[x, y, x + w, y + h]]), K, E
+        return image, np.float32([[x, y, x + w, y + h]]), K, E
+
+
+def projected_box(world_vertices, intrinsic, extrinsic, image_size):
+    """A padded SAM prompt on an additional calibrated view of the same timestamp."""
+    camera = world_vertices @ extrinsic[:3, :3].T + extrinsic[:3, 3]
+    if not np.isfinite(camera).all() or (camera[:, 2] <= 0).any():
+        return None
+    projected = camera @ intrinsic.T
+    xy = projected[:, :2] / projected[:, 2:]
+    low, high = xy.min(0), xy.max(0)
+    margin = 0.125 * (high - low)
+    low = np.maximum(0.0, low - margin)
+    high = np.minimum(image_size[::-1], high + margin)
+    if (high - low).min() < 2:
+        return None
+    return np.asarray([[*low, *high]], dtype=np.float32)

@@ -72,7 +72,33 @@ def pack(head, params, extrinsics):
     )
 
 
-def fit(capture, frame, model, estimator, nv, layer, steps):
+class PersonDetector:
+    """Supply initial boxes for calibrated captures distributed without foreground mattes."""
+
+    def __init__(self, weights):
+        self.weights = weights
+        self.model = None
+
+    def box(self, rgb):
+        if self.weights is None:
+            raise ValueError(
+                "This capture needs --person-detector with local person detection weights"
+            )
+        if self.model is None:
+            from ultralytics import YOLO
+
+            self.model = YOLO(str(self.weights))
+        (prediction,) = self.model.predict(
+            rgb[:, :, ::-1], classes=[0], conf=0.35, device="cuda", verbose=False
+        )
+        boxes = prediction.boxes
+        if not len(boxes):
+            return None
+        selected = int(boxes.conf.argmax())
+        return boxes.xyxy[selected : selected + 1].detach().cpu().numpy()
+
+
+def fit(capture, frame, model, estimator, nv, layer, steps, detector=None):
     from world_root import world_init
     from upstream.torch_fn import reproject_multiview
     from upstream.visibility_local import compute_keypoint_visibility_raycast_gpu
@@ -97,10 +123,11 @@ def fit(capture, frame, model, estimator, nv, layer, steps):
         "scale_params",
         "shape_params",
     )
-    for camera in sorted(capture.frames[frame]):
-        view = capture.view(frame, camera)
+    boxes, box_sources = [], []
+
+    def observe(camera, view, source):
         if view is None:
-            continue
+            return
         rgb, bbox, K, E = view
         K, E = gpu(K), gpu(E)
         with torch.no_grad():
@@ -116,11 +143,44 @@ def fit(capture, frame, model, estimator, nv, layer, steps):
             )
             params.append(p)
             camera_ids.append(camera)
+            boxes.append(bbox[0])
+            box_sources.append(source)
             root_errors.append(diag["after_max_m"])
             cameras.append(E)
             intrinsics.append(K)
             targets.append(a["pred_keypoints_2d"])
             visibility.append(0.3 + 0.7 * occ)
+
+    available = sorted(capture.frames[frame])
+    without_mask = []
+    for camera in available:
+        if capture.has_mask(frame, camera):
+            observe(camera, capture.view(frame, camera), "mask")
+        else:
+            without_mask.append(camera)
+    if without_mask and len(params) < 2:
+        detector = detector or PersonDetector(None)
+        # Start around the rig; try the other observations if a detection is missing.
+        seed_indices = np.linspace(
+            0, len(without_mask), min(4, len(without_mask)), endpoint=False, dtype=int
+        )
+        preferred = [without_mask[i] for i in seed_indices]
+        for camera in preferred + [c for c in without_mask if c not in preferred]:
+            rgb, _, K, E = capture.pixels(frame, camera)
+            box = detector.box(rgb)
+            if box is not None:
+                observe(camera, (rgb, box, K, E), "detector")
+            if len(params) >= 4:
+                break
+        without_mask = [c for c in without_mask if c not in camera_ids]
+    if without_mask and len(params) >= 2:
+        # Estimate the prompt using only simultaneous calibrated observations.
+        # The extra camera supplies its own independent SAM joints to the final fit.
+        with torch.no_grad():
+            seed = nv.build_robust_initial_mhr_inputs(layer, nv.average_mhr_inputs(params), params)
+            world_vertices = layer(seed)["pred_vertices"][0].cpu().numpy()
+        for camera in without_mask:
+            observe(camera, capture.view(frame, camera, world_vertices), "projected")
     if len(cameras) < 2:
         raise ValueError("Fewer than two usable camera views")
     E, K, target, weight = map(torch.stack, (cameras, intrinsics, targets, visibility))
@@ -141,11 +201,12 @@ def fit(capture, frame, model, estimator, nv, layer, steps):
         k: v.detach().requires_grad_(True) for k, v in nv.mhr_inputs_to_opt_params(init).items()
     }
     optimizer = torch.optim.Adam(variables.values(), lr=0.003)
+    camera_to_world = E.inverse()
     for _ in range(steps):
         optimizer.zero_grad(set_to_none=True)
         current = nv.opt_params_to_mhr_inputs(variables)
         joints = layer(current, keypoints_only=True)["pred_keypoints_3d"]
-        loss = nv.reprojection_error(target, weight, joints, K, E.inverse())
+        loss = nv.reprojection_error(target, weight, joints, K, camera_to_world)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(variables.values(), float("inf"), error_if_nonfinite=True)
         optimizer.step()
@@ -166,6 +227,8 @@ def fit(capture, frame, model, estimator, nv, layer, steps):
         frame=frame,
         capture=capture.row["key"],
         camera_ids=camera_ids,
+        bbox_xyxy=np.asarray(boxes),
+        bbox_source=np.asarray(box_sources),
         available_camera_ids=sorted(capture.frames[frame]),
         root_transform_max_m=root_errors,
         has_pose=True,
@@ -194,6 +257,11 @@ def main():
     parser.add_argument("--shards", type=int, default=1)
     parser.add_argument("--limit-per-capture", type=int)
     parser.add_argument("--iterations", type=int, default=200)
+    parser.add_argument(
+        "--person-detector",
+        type=Path,
+        help="Optional local YOLO weights for captures without mattes",
+    )
     args = parser.parse_args()
     if not (0 <= args.shard < args.shards and args.iterations > 0):
         parser.error("Invalid shard or iteration count")
@@ -208,6 +276,7 @@ def main():
     model.eval().requires_grad_(False)
     estimator = SAM3DBodyEstimator(model, cfg)
     layer = nv.MHRLayer(NeutralFace(model.head_pose))
+    detector = PersonDetector(args.person_detector)
     failures = 0
     consecutive_errors = 0
     for row in json.loads(args.manifest.read_text())[args.shard :: args.shards]:
@@ -243,7 +312,16 @@ def main():
                     started = time.monotonic()
                     try:
                         with open(os.devnull, "w") as quiet, redirect_stdout(quiet):
-                            data = fit(capture, frame, model, estimator, nv, layer, args.iterations)
+                            data = fit(
+                                capture,
+                                frame,
+                                model,
+                                estimator,
+                                nv,
+                                layer,
+                                args.iterations,
+                                detector,
+                            )
                         save(path, data)
                         consecutive_errors = 0
                         print(

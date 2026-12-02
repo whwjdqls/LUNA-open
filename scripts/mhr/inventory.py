@@ -5,6 +5,7 @@ from collections import defaultdict
 import json
 from pathlib import Path
 import re
+import sys
 
 
 def main():
@@ -23,6 +24,9 @@ def main():
     parser.add_argument("--mvh", type=Path, help="Root containing train and test folders")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--dna-manifest", type=Path, action="append", default=[])
+    parser.add_argument(
+        "--unavailable-json", type=Path, help="Record local SMCs without readable calibrated RGB"
+    )
     args = parser.parse_args()
     groups = defaultdict(list)
 
@@ -41,6 +45,13 @@ def main():
         for pack in sorted(root.glob("*.zip")):
             if re.fullmatch(r"\d+_(inner|outer)_\d+", pack.stem):
                 add("dress/" + pack.stem, kind="dress_zip", path=str(pack))
+    released = [
+        row
+        for manifest in args.dna_manifest
+        for row in json.loads(manifest.read_text())["captures"]
+    ]
+    known = {row["rgb"]: row["calibration"] for row in released}
+    unavailable = {}
     for root in args.dna:
         for rgb in sorted(root.glob("Part */*_main/*.smc")):
             part = int(rgb.parents[1].name.split()[-1])
@@ -49,20 +60,40 @@ def main():
                 / f"dna_rendering_part{part}_annotations"
                 / (rgb.stem + "_annots.smc")
             )
-            if annotations.is_file():
-                add(
-                    f"dna/{part}/{rgb.stem}",
-                    kind="dna",
-                    path=str(rgb),
-                    annotations=str(annotations),
-                )
-    for manifest in args.dna_manifest:
-        for row in json.loads(manifest.read_text())["captures"]:
-            source = dict(kind="dna", path=row["rgb"], annotations=row["calibration"])
-            # Replace the direct pair with its superset if crop masks add more observations.
-            if source in groups[row["key"]]:
-                groups[row["key"]].remove(source)
-            add(row["key"], **source, mask_pack=row["mask_pack"])
+            if not annotations.is_file():
+                if str(rgb) in known:
+                    annotations = Path(known[str(rgb)])
+                else:
+                    import h5py
+
+                    try:
+                        with h5py.File(rgb, "r") as f:
+                            if len(f["Camera_Parameter"]) < 2 or len(f["Camera_5mp"]) < 2:
+                                raise ValueError("Fewer than two RGB or calibrated cameras")
+                            # A truncated HDF5 stub can have intact root metadata.
+                            colors = next(iter(f["Camera_5mp"].values()))["color"]
+                            encoded = colors[next(iter(colors))]
+                            import cv2
+
+                            if (
+                                encoded.size < 32
+                                or cv2.imdecode(encoded[()], cv2.IMREAD_REDUCED_COLOR_8) is None
+                            ):
+                                raise ValueError("Unreadable encoded color frame")
+                    except (KeyError, RuntimeError, OSError, ValueError, StopIteration) as error:
+                        unavailable[str(rgb)] = str(error)
+                        continue
+                    annotations = rgb
+            add(f"dna/{part}/{rgb.stem}", kind="dna", path=str(rgb), annotations=str(annotations))
+    for row in released:
+        source = dict(kind="dna", path=row["rgb"], annotations=row["calibration"])
+        if source in groups[row["key"]]:
+            groups[row["key"]].remove(source)
+        add(row["key"], **source, mask_pack=row["mask_pack"])
+    if args.unavailable_json:
+        args.unavailable_json.write_text(json.dumps(unavailable, indent=2) + "\n")
+    if unavailable:
+        print(f"{len(unavailable)} unpaired SMCs lack readable calibrated RGB", file=sys.stderr)
     if args.mvh:
         for split in ("test", "train"):
             for outfit in sorted((args.mvh / split).iterdir()):

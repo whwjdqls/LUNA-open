@@ -1,6 +1,6 @@
 # Framewise multiview MHR fits for ARG-Avatar
 
-One record describes one outfit at one synchronized source timestamp. Each camera contributes SAM 3D Body full-body and hand predictions from RGB, the calibrated intrinsic matrix and a person box obtained from its foreground mask. DNA-Rendering images and masks are rectified together. The fitter uses every camera with paired RGB, calibration and a usable mask. It estimates the world pose, 45 shape coefficients and 28 skeletal scale coefficients independently at each timestamp. Dataset SMPL-X parameters are unnecessary.
+One record describes one outfit at one synchronized source timestamp. The fitter runs SAM 3D Body full-body and hand inference from each synchronized RGB view with known intrinsics and extrinsics. DNA-Rendering cameras use rectified images and masks. When available, foreground masks supply person boxes. For additional cameras, a preliminary mesh from the same timestamp projects a person box into that camera with 12.5% padding per side. Each additional view supplies its own SAM predictions for the final multiview fit. For captures without masks, the optional YOLO person detector initializes boxes in up to four successful views. Each NPZ records the box and its source for each fitting camera. It estimates the world pose, 45 shape coefficients and 28 skeletal scale coefficients independently at each timestamp. Dataset SMPL-X parameters are unnecessary.
 
 ## Run
 
@@ -15,10 +15,10 @@ python scripts/mhr/inventory.py \
   --dna "$DNA_SMC_ROOT" --dna-manifest "$DNA_CAPTURE_MANIFEST" \
   --mvh "$MVH_TRAIN_TEST_ROOT" --output captures.json
 python scripts/mhr/fit_framewise.py --manifest captures.json --weights "$SAM_WEIGHTS" \
-  --fitter /scratch/mhr-adapter --output "$MHR_OUTPUT"
+  --fitter /scratch/mhr-adapter --output "$MHR_OUTPUT" --person-detector "$YOLO_WEIGHTS"
 ```
 
-Supply the dataset switches for the local sources you have. Repeat roots to combine partially overlapping exports. 4D-DRESS input is an extracted capture or a take ZIP with cameras.json and per-camera images/masks. DNA accepts paired SMCs and the manifest for the separately packed cropped masks. MVHumanNet++ preserves named A-pose samples as distinct from numeric frames. Use a fixed manifest with zero-based `--shard k --shards n` to distribute captures. `--limit-per-capture 1` checks the first eligible frame of each listed capture. The output path incorporates dataset, source capture and original frame ID. Workers publish each NPZ by atomic replacement. Use a separate output root when changing the fit configuration.
+Supply the dataset switches for the local sources you have. For mask-free captures the detector uses Ultralytics and local YOLOv8x weights trained on COCO. We tested Ultralytics 8.3.253. For inventories with embedded DNA calibrations, use `--unavailable-json paths.json` to record unreadable source files. Repeat roots to combine partially overlapping exports. 4D-DRESS input is an extracted capture or a take ZIP with cameras.json and per-camera images/masks. DNA accepts paired SMCs and the manifest for the separately packed cropped masks. MVHumanNet++ preserves named A-pose samples as distinct from numeric frames. Use a fixed manifest with zero-based `--shard k --shards n` to distribute captures. `--limit-per-capture 1` checks the first eligible frame of each listed capture. The output path incorporates dataset, source capture and original frame ID. Workers publish each NPZ by atomic replacement. Use a separate output root when changing the fit configuration.
 
 ## Fit and replay
 
@@ -34,3 +34,7 @@ The corrected camera-to-world initialization verifies the transformed MHR joints
 | `factorized_vertex_max_m` | scalar | Maximum vertex replay error against the full fitted rig |
 
 For an ARG-Avatar camera record use the shared `mhr_model_params`, `shape`, `hand` and `scale` arrays, the matching camera row of `cam_rot` and `pred_cam_t`, and the saved `has_pose` and `is_factorized` flags. The MHR layer returns centimetres. To reproduce the world-space mesh, evaluate the MHR rig using the root-free parameters, shape and 72 zeros for expression, convert to metres, flip the Y and Z axes, then apply `world_rot` and `world_trans`. Every saved frame passes a maximum replay-error threshold of 0.1 mm.
+
+## Independent replay
+
+`check_replay.py` reopens saved fits with the released TorchScript MHR rig on CPU. It reconstructs all vertices both ways, checks the captured and stored cameras, and writes silhouette overlays and per-camera CSV measurements. Withheld camera IDs can be requested using `--cameras`. IoU compares a body rig with the dressed foreground at a maximum image dimension of 960 pixels. Cameras without a captured matte retain the replay measurements and an empty IoU field.

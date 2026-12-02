@@ -276,12 +276,23 @@ def finish_frame(problem, state, model, layer, steps, batch_size):
 
 
 def fit_frames(
-    capture, frames, model, estimator, nv, layer, steps, detector=None, view_batch_size=1
+    capture,
+    frames,
+    model,
+    estimator,
+    nv,
+    layer,
+    steps,
+    detector=None,
+    view_batch_size=1,
+    view_batch_min_cameras=1,
 ):
-    problems = [
-        prepare_frame(capture, frame, estimator, nv, layer, detector, view_batch_size)
-        for frame in frames
-    ]
+    problems = []
+    for frame in frames:
+        camera_batch = (
+            view_batch_size if len(capture.frames[frame]) >= view_batch_min_cameras else 1
+        )
+        problems.append(prepare_frame(capture, frame, estimator, nv, layer, detector, camera_batch))
     states = solve_frames(problems, nv, layer, steps)
     return [
         finish_frame(p, state, model, layer, steps, len(problems))
@@ -389,6 +400,12 @@ def main():
         help="Number of independent camera crops per SAM batch",
     )
     parser.add_argument(
+        "--view-batch-min-cameras",
+        type=int,
+        default=1,
+        help="Use a single crop per SAM pass below this many available cameras at a timestamp",
+    )
+    parser.add_argument(
         "--frame-batch-size",
         type=int,
         default=1,
@@ -399,6 +416,7 @@ def main():
         0 <= args.shard < args.shards
         and args.iterations > 0
         and args.view_batch_size > 0
+        and args.view_batch_min_cameras > 0
         and args.frame_batch_size > 0
     ):
         parser.error("Invalid shard or iteration count")
@@ -439,6 +457,7 @@ def main():
                     steps=args.iterations,
                     detector=detector,
                     view_batch_size=args.view_batch_size,
+                    view_batch_min_cameras=args.view_batch_min_cameras,
                 )
                 for frame, saved in fit_to_storage(pending, args.frame_batch_size, run_fit):
                     if saved:

@@ -1,11 +1,11 @@
 """Index local take folders, packed 4D-DRESS takes, paired DNA SMCs, and MVHumanNet++ outfits."""
 
 import argparse
-from collections import defaultdict
 import json
-from pathlib import Path
 import re
 import sys
+from collections import defaultdict
+from pathlib import Path
 
 
 def main():
@@ -53,12 +53,14 @@ def main():
     known = {row["rgb"]: row["calibration"] for row in released}
     unavailable = {}
     for root in args.dna:
-        for rgb in sorted(root.glob("Part */*_main/*.smc")):
-            part = int(rgb.parents[1].name.split()[-1])
+        motion = root.glob("Part */*_main/*.smc")
+        apose = root.glob("Part */*_apose/apose_main/*.smc")
+        for rgb in sorted([*motion, *apose]):
+            # A-pose RGB archives are nested one directory below the motion layout.
+            part_root = rgb.parents[2] if rgb.parent.name == "apose_main" else rgb.parents[1]
+            part = int(part_root.name.split()[-1])
             annotations = (
-                rgb.parents[1]
-                / f"dna_rendering_part{part}_annotations"
-                / (rgb.stem + "_annots.smc")
+                part_root / f"dna_rendering_part{part}_annotations" / (rgb.stem + "_annots.smc")
             )
             if not annotations.is_file():
                 if str(rgb) in known:

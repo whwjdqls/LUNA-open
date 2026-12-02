@@ -55,3 +55,23 @@ def test_batched_save_retries_singletons_and_preserves_frame_names(tmp_path):
         with np.load(tmp_path / (str(t) + ".npz")) as record:
             assert int(record["frame_batch_size"]) == size
             assert record["frame"].item() == t
+
+
+def test_view_batch_threshold_preserves_independent_camera_sets(monkeypatch):
+    import fit_framewise as fw
+
+    capture = SimpleNamespace(frames={4: list(range(16)), 7: list(range(47)), 9: list(range(60))})
+    monkeypatch.setattr(
+        fw, "prepare_frame", lambda cap, frame, est, nv, layer, det, batch: (frame, batch)
+    )
+    monkeypatch.setattr(
+        fw, "solve_frames", lambda problems, nv, layer, steps: [None] * len(problems)
+    )
+    monkeypatch.setattr(fw, "finish_frame", lambda p, *args: p)
+    args = capture, [4, 7, 9], None, None, None, None, 200
+    assert fw.fit_frames(*args, view_batch_size=4, view_batch_min_cameras=47) == [
+        (4, 1),
+        (7, 4),
+        (9, 4),
+    ]
+    assert fw.fit_frames(*args, view_batch_size=4) == [(4, 4), (7, 4), (9, 4)]

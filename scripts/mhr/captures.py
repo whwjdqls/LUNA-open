@@ -1,0 +1,171 @@
+"""Read synchronized, calibrated original views. Frame IDs retain their source numbering."""
+
+from collections import defaultdict
+from contextlib import ExitStack
+from pathlib import Path
+from zipfile import ZipFile
+import json
+import pickle
+
+import cv2
+import h5py
+import numpy as np
+
+
+def id_map(keys):
+    mapping = {}
+    for key in keys:
+        if str(key).isdigit():
+            number = int(key)
+            if number in mapping:
+                raise ValueError(f"Duplicate numeric ID {key}")
+            mapping[number] = key
+    return mapping
+
+
+def decode(buffer, color):
+    image = cv2.imdecode(np.frombuffer(buffer, np.uint8), color)
+    if image is None:
+        raise ValueError("Undecodable capture image")
+    return image
+
+
+class Capture(ExitStack):
+    def __init__(self, row):
+        super().__init__()
+        self.row = row
+        self.kind = row["kind"]
+        self.root = Path(row.get("path", "."))
+        self.calibration = {}
+        self.frames = defaultdict(dict)
+
+    def __enter__(self):
+        super().__enter__()
+        try:
+            getattr(self, "open_" + self.kind)()
+        except BaseException:
+            self.close()
+            raise
+        return self
+
+    def open_union(self):
+        # Alternate exports of one take can contain different cameras or timestamps.
+        self.children = []
+        for source in self.row["sources"]:
+            child = self.enter_context(Capture(dict(key=self.row["key"], **source)))
+            self.children.append(child)
+            for frame, observations in child.frames.items():
+                for camera in observations:
+                    self.frames[frame].setdefault(camera, child)
+
+    def open_mvh(self):
+        for calibration in sorted(self.root.glob("cameras/cam_*/camera.npz")):
+            name = calibration.parent.name
+            camera = int(name.split("_")[-1])
+            with np.load(calibration) as c:
+                self.calibration[camera] = c["intrinsic"], c["extrinsic"], None
+            masks = self.root / "masks" / name
+            for image in (self.root / "images" / name).glob("*.jpg"):
+                mask = masks / (image.stem + ".png")
+                if mask.is_file():
+                    frame = int(image.stem) if image.stem.isdecimal() else image.stem
+                    self.frames[frame][camera] = image, mask
+
+    def open_dress(self):
+        with (self.root / "cameras.pkl").open("rb") as file:
+            cameras = pickle.load(file)
+        for name, c in cameras.items():
+            camera = int(name)
+            self.calibration[camera] = c["intrinsics"], c["extrinsics"], None
+            for image in (self.root / name / "images").glob("capture-f*.png"):
+                stem = image.stem.split("-f")[-1]
+                mask = self.root / name / "masks" / ("mask-f" + stem + ".png")
+                if mask.is_file():
+                    self.frames[int(stem)][camera] = image, mask
+
+    def open_dress_zip(self):
+        self.archive = self.enter_context(ZipFile(self.root))
+        entries = set(self.archive.namelist())
+        cameras = json.loads(self.archive.read("cameras.json"))
+        for name, c in cameras.items():
+            self.calibration[int(name)] = c["K"], c["w2c"], None
+        for item in entries:
+            if "/images/" in item:
+                cam, _, filename = item.split("/")
+                mask = item.replace("/images/", "/masks/")
+                if mask in entries and int(cam) in self.calibration:
+                    self.frames[int(Path(filename).stem)][int(cam)] = item, mask
+
+    def open_dna(self):
+        self.rgb = self.enter_context(h5py.File(self.root, "r"))
+        self.ann = self.enter_context(h5py.File(self.row["annotations"], "r"))
+        calibrations = id_map(self.ann["Camera_Parameter"])
+        packed_masks = defaultdict(dict)
+        if self.row.get("mask_pack"):
+            self.archive = self.enter_context(ZipFile(self.row["mask_pack"]))
+            self.crops = json.loads(self.archive.read("bbox_orig.json"))
+            for item in self.archive.namelist():
+                if item.endswith(".png"):
+                    camera, filename = item.split("/")
+                    packed_masks[int(camera)][int(Path(filename).stem)] = item
+        masks = id_map(self.ann.get("Mask", {}))
+        for group in ("Camera_5mp", "Camera_12mp"):
+            for cam, name in id_map(self.rgb.get(group, {})).items():
+                if (cam not in masks and cam not in packed_masks) or cam not in calibrations:
+                    continue
+                if (group == "Camera_12mp") != (cam >= 48):
+                    raise ValueError(f"Ambiguous global camera ID {group}/{name}")
+                cg = self.ann["Camera_Parameter"][calibrations[cam]]
+                self.calibration[cam] = (
+                    cg["K"][()],
+                    np.linalg.inv(cg["RT"][()]),
+                    cg["D"][()].ravel(),
+                )
+                colors = self.rgb[group][name]["color"]
+                routes = dict(packed_masks.get(cam, {}))
+                if cam in masks:
+                    mattes = self.ann["Mask"][masks[cam]]["mask"]
+                    routes.update((f, mattes.name + "/" + k) for f, k in id_map(mattes).items())
+                for frame, image_key in id_map(colors).items():
+                    if frame in routes:
+                        self.frames[frame][cam] = colors.name + "/" + image_key, routes[frame]
+
+    def view(self, frame, camera):
+        if self.kind == "union":
+            return self.frames[frame][camera].view(frame, camera)
+        image, mask = self.frames[frame][camera]
+        if self.kind == "dna":
+            image = decode(self.rgb[image][()], cv2.IMREAD_COLOR)
+            if mask.startswith("/"):
+                mask = decode(self.ann[mask][()], cv2.IMREAD_GRAYSCALE)
+            else:
+                cropped = decode(self.archive.read(mask), cv2.IMREAD_GRAYSCALE)
+                x0, y0, x1, y1 = self.crops[f"{camera:02d}"]["bbox"]
+                mask = np.zeros(image.shape[:2], dtype=np.uint8)
+                mask[y0 : y1 + 1, x0 : x1 + 1] = cropped
+        elif self.kind == "dress_zip":
+            image = decode(self.archive.read(image), cv2.IMREAD_COLOR)
+            mask = decode(self.archive.read(mask), cv2.IMREAD_GRAYSCALE)
+        else:
+            image = cv2.imread(str(image), cv2.IMREAD_COLOR)
+            mask = cv2.imread(str(mask), cv2.IMREAD_GRAYSCALE)
+        if image is None or mask is None or image.shape[:2] != mask.shape:
+            raise ValueError(f"Invalid input for {self.row['key']}/{frame}/{camera}")
+        K, extrinsics, distortion = self.calibration[camera]
+        K = np.asarray(K, np.float64)
+        E = np.eye(4)
+        E[:3] = np.asarray(extrinsics)[:3]
+        if not np.isfinite(K).all() or not np.allclose(
+            E[:3, :3].T @ E[:3, :3], np.eye(3), atol=1e-4
+        ):
+            raise ValueError("Invalid camera calibration")
+        if distortion is not None and np.any(distortion):
+            h, w = mask.shape
+            x, y = cv2.initUndistortRectifyMap(K, distortion, None, K, (w, h), cv2.CV_16SC2)
+            image = cv2.remap(image, x, y, cv2.INTER_LINEAR)
+            mask = cv2.remap(mask, x, y, cv2.INTER_NEAREST)
+        box = cv2.boundingRect((mask >= 128).astype(np.uint8))
+        x, y, w, h = box
+        if min(w, h) < 2:
+            return None
+        return cv2.cvtColor(image, cv2.COLOR_BGR2RGB), np.float32([[x, y, x + w, y + h]]), K, E

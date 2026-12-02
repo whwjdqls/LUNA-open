@@ -1,0 +1,36 @@
+# Framewise multiview MHR fits for ARG-Avatar
+
+One record describes one outfit at one synchronized source timestamp. Each camera contributes SAM 3D Body full-body and hand predictions from RGB, the calibrated intrinsic matrix and a person box obtained from its foreground mask. DNA-Rendering images and masks are rectified together. The fitter uses every camera with paired RGB, calibration and a usable mask. It estimates the world pose, 45 shape coefficients and 28 skeletal scale coefficients independently at each timestamp. Dataset SMPL-X parameters are unnecessary.
+
+## Run
+
+Use an environment with the Meta SAM 3D Body DINOv3 checkpoint and MHR rig, CUDA-enabled PyTorch and PyTorch3D, OpenCV, h5py, scipy, trimesh and tqdm. Obtain the weights following the [Meta release instructions](https://github.com/facebookresearch/sam-3d-body). Prepare the numerical routines from the pinned [NVIDIA multiview implementation](https://github.com/nvidia-isaac/video_to_data/blob/1e862a8984bf28474c324c1b49db99b2da7ece80/reconstruction/modules/v2d_sam3d_body/lib/mv_optimize_mhr_params.py).
+
+```bash
+git clone https://github.com/nvidia-isaac/video_to_data.git
+git -C video_to_data checkout 1e862a8984bf28474c324c1b49db99b2da7ece80
+python scripts/mhr/prepare_fitter.py video_to_data /scratch/mhr-adapter
+python scripts/mhr/inventory.py \
+  --dress "$DRESS_EXTRACTED" --dress-packs "$DRESS_PACKS" \
+  --dna "$DNA_SMC_ROOT" --dna-manifest "$DNA_CAPTURE_MANIFEST" \
+  --mvh "$MVH_TRAIN_TEST_ROOT" --output captures.json
+python scripts/mhr/fit_framewise.py --manifest captures.json --weights "$SAM_WEIGHTS" \
+  --fitter /scratch/mhr-adapter --output "$MHR_OUTPUT"
+```
+
+Supply the dataset switches for the local sources you have. Repeat roots to combine partially overlapping exports. 4D-DRESS input is an extracted capture or a take ZIP with cameras.json and per-camera images/masks. DNA accepts paired SMCs and the manifest for the separately packed cropped masks. MVHumanNet++ preserves named A-pose samples as distinct from numeric frames. Use a fixed manifest with zero-based `--shard k --shards n` to distribute captures. `--limit-per-capture 1` checks the first eligible frame of each listed capture. The output path incorporates dataset, source capture and original frame ID. Workers publish each NPZ by atomic replacement. Use a separate output root when changing the fit configuration.
+
+## Fit and replay
+
+The corrected camera-to-world initialization verifies the transformed MHR joints against the rigidly transformed input joints to within 2 mm. Visibility weighting and consensus initialization follow the pinned NVIDIA solver. Adam runs 200 updates with a learning rate of 0.003 on the robust multiview 2D joint reprojection objective. Each frame has its own identity and optimizer state. No temporal term is evaluated. The output includes the per-view mean pixel errors before and after fitting. They measure agreement with the input SAM detections and cannot establish ground-truth accuracy.
+
+| NPZ field | Shape | Meaning |
+| --- | --- | --- |
+| `mhr_model_params`, `full_model_params` | 204 each | Native pose vector with its first six root entries zeroed, and the fitted vector with root |
+| `shape`, `scale`, `hand`, `body` | 45, 28, 108, 133 | Per-frame SAM/MHR coefficients |
+| `world_rot`, `world_trans` | 3×3, 3 | Root-free OpenCV-oriented mesh to dataset world, in metres |
+| `camera_ids`, `K`, `world_to_camera` | V, V×3×3, V×4×4 | Ordered fitting cameras, rectified intrinsics and dataset extrinsics |
+| `cam_rot`, `pred_cam_t` | V×3×3, V×3 | Root-free mesh to each camera, in metres |
+| `factorized_vertex_max_m` | scalar | Maximum vertex replay error against the full fitted rig |
+
+For an ARG-Avatar camera record use the shared `mhr_model_params`, `shape`, `hand` and `scale` arrays, the matching camera row of `cam_rot` and `pred_cam_t`, and the saved `has_pose` and `is_factorized` flags. The MHR layer returns centimetres. To reproduce the world-space mesh, evaluate the MHR rig using the root-free parameters, shape and 72 zeros for expression, convert to metres, flip the Y and Z axes, then apply `world_rot` and `world_trans`. Every saved frame passes a maximum replay-error threshold of 0.1 mm.

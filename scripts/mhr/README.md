@@ -24,6 +24,8 @@ Supply the dataset switches for the local sources you have. For mask-free captur
 
 By default SAM evaluates one camera at a time. Use `--view-batch-size 4` to batch the body and hand network passes across up to four cameras from a single frame. Each camera keeps its own intrinsics, crop and single-person wrist-prompt refinement. The final fit uses all accepted cameras together. The output records the requested batch size. GPU batching can change floating-point predictions, particularly for articulated extremities.
 
+Use `--cache-hand-layout` to reuse the released rig's hand channel indices during geometric fitting. The PCA coefficients, angle conversions and all 200 optimizer steps are the same. This option also applies during camera-to-world initialization. The input SAM estimator uses its original hand inference code in both modes. New NPZs record the choice in `cached_hand_layout`.
+
 The camera-to-world initialization composes the dataset rotation with the MHR root rotation in the rig's coordinate basis. MHR applies the extrinsic XYZ angles as `Rz(yaw) @ Ry(pitch) @ Rx(roll)`. Translation aligns the joint centroids. The fitter verifies every transformed joint against its rigidly transformed camera-space counterpart. Residuals above 0.05 mm trigger the numerical initializer, which must reproduce the joints within 2 mm. Visibility weighting and consensus initialization follow the pinned NVIDIA solver. Adam runs 200 updates with a learning rate of 0.003 on the robust multiview 2D joint reprojection objective. Each frame has its own identity and optimizer state. The output includes the per-view mean pixel errors before and after fitting. They measure agreement with the input SAM detections.
 
 | NPZ field | Shape | Meaning |

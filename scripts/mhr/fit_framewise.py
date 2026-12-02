@@ -21,9 +21,14 @@ from captures import Capture
 class NeutralFace(torch.nn.Module):
     """Use the neutral expression only in the fitting layer."""
 
-    def __init__(self, head):
+    def __init__(self, head, cache_hand_layout=False):
         super().__init__()
         self.head = head
+        self.hand_layout = None
+        if cache_hand_layout:
+            from hand_layout import HandLayout
+
+            self.hand_layout = HandLayout(head)
 
     @property
     def faces(self):
@@ -31,6 +36,12 @@ class NeutralFace(torch.nn.Module):
 
     def mhr_forward(self, **kwargs):
         shape = kwargs["shape_params"]
+        if self.hand_layout is not None and kwargs.get("hand_pose_params") is not None:
+            hands = kwargs["hand_pose_params"]
+            kwargs["body_pose_params"] = self.hand_layout.insert(
+                self.head, kwargs["body_pose_params"], hands
+            )
+            kwargs["hand_pose_params"] = None
         return self.head.mhr_forward(**kwargs, expr_params=shape.new_zeros(len(shape), 72))
 
 
@@ -230,6 +241,8 @@ def fit(capture, frame, model, estimator, nv, layer, steps, detector=None, view_
         iterations=steps,
         schema_version=1,
         view_batch_size=view_batch_size,
+        cached_hand_layout=getattr(getattr(layer, "mhr_head", None), "hand_layout", None)
+        is not None,
     )
 
 
@@ -252,6 +265,11 @@ def main():
     parser.add_argument("--shards", type=int, default=1)
     parser.add_argument("--limit-per-capture", type=int)
     parser.add_argument("--iterations", type=int, default=200)
+    parser.add_argument(
+        "--cache-hand-layout",
+        action="store_true",
+        help="Reuse fixed hand rotation channel indices across independent MHR fitting iterations",
+    )
     parser.add_argument(
         "--person-detector",
         type=Path,
@@ -276,7 +294,7 @@ def main():
     )
     model.eval().requires_grad_(False)
     estimator = SAM3DBodyEstimator(model, cfg)
-    layer = nv.MHRLayer(NeutralFace(model.head_pose))
+    layer = nv.MHRLayer(NeutralFace(model.head_pose, args.cache_hand_layout))
     detector = PersonDetector(args.person_detector)
     failures = 0
     consecutive_errors = 0

@@ -177,8 +177,10 @@ def prepare_frame(capture, frame, estimator, nv, layer, detector, view_batch_siz
         visibility.append(0.3 + 0.7 * occ)
 
     available = sorted(capture.frames[frame])
-    masked = [camera for camera in available if capture.has_mask(frame, camera)]
-    without_mask = [camera for camera in available if camera not in masked]
+    limit = getattr(capture, "camera_limit", None)
+    selected = capture.selected_cameras(frame) if limit else available
+    masked = [camera for camera in selected if capture.has_mask(frame, camera)]
+    without_mask = [camera for camera in selected if camera not in masked]
     observe_group((camera, capture.view(frame, camera), "mask") for camera in masked)
     if without_mask and len(params) < 2:
         detector = detector or PersonDetector(None)
@@ -218,6 +220,8 @@ def prepare_frame(capture, frame, estimator, nv, layer, detector, view_batch_siz
         bbox_xyxy=np.asarray(boxes),
         bbox_source=np.asarray(box_sources),
         available_camera_ids=available,
+        selected_camera_ids=selected,
+        camera_limit=limit or 0,
         root_transform_max_m=root_errors,
         has_pose=True,
         is_factorized=1,
@@ -226,6 +230,10 @@ def prepare_frame(capture, frame, estimator, nv, layer, detector, view_batch_siz
         cached_hand_layout=getattr(getattr(layer, "mhr_head", None), "hand_layout", None)
         is not None,
     )
+    if len(selected) < len(available):
+        metadata["available_world_to_camera"] = np.stack(
+            [capture.extrinsic(frame, camera) for camera in available]
+        ).astype(np.float32)
     # Convert each timestamp separately: the upstream converter averages shape/scale over its input.
     return FrameProblem(
         nv.mhr_inputs_to_opt_params(init), target, weight, K, E, initial_px, metadata
@@ -291,7 +299,11 @@ def fit_frames(
 ):
     problems = []
     for frame in frames:
-        cameras = capture.frames[frame]
+        cameras = (
+            capture.selected_cameras(frame)
+            if getattr(capture, "camera_limit", None)
+            else capture.frames[frame]
+        )
         batch_views = len(cameras) >= view_batch_min_cameras or (
             len(cameras) == view_batch_masked_camera_count
             and all(capture.has_mask(frame, camera) for camera in cameras)
@@ -339,10 +351,20 @@ def pending_frames(capture, frames, folder, steps):
                         f"Incompatible saved fit at {path}. Select a new output directory."
                     )
                 previous = set(existing["available_camera_ids"].tolist())
+                previous_selection = (
+                    set(existing["selected_camera_ids"].tolist())
+                    if "selected_camera_ids" in existing
+                    else previous
+                )
             available = set(capture.frames[frame])
-            if previous.issuperset(available):
+            desired = (
+                set(capture.selected_cameras(frame))
+                if getattr(capture, "camera_limit", None)
+                else available
+            )
+            if previous.issuperset(available) and previous_selection.issuperset(desired):
                 continue
-            if not previous.issubset(available):
+            if not previous.issubset(available) or not previous_selection.issubset(desired):
                 raise ValueError(
                     f"Combine all previously available cameras before extending {path}"
                 )
@@ -432,6 +454,11 @@ def main():
         default=1,
         help="Number of independent timestamp fits per MHR optimizer batch",
     )
+    parser.add_argument(
+        "--max-cameras",
+        type=int,
+        help="Select up to this many calibrated views at evenly spaced rig azimuths",
+    )
     args = parser.parse_args()
     if not (
         0 <= args.shard < args.shards
@@ -439,6 +466,7 @@ def main():
         and args.view_batch_size > 0
         and args.view_batch_min_cameras > 0
         and (args.view_batch_masked_camera_count is None or args.view_batch_masked_camera_count > 0)
+        and (args.max_cameras is None or args.max_cameras >= 2)
         and args.frame_batch_size > 0
     ):
         parser.error("Invalid shard or iteration count")
@@ -466,6 +494,7 @@ def main():
         folder.mkdir(parents=True, exist_ok=True)
         try:
             with Capture(row) as capture:
+                capture.camera_limit = args.max_cameras
                 eligible = sorted(
                     (t for t, cams in capture.frames.items() if len(cams) >= 2),
                     key=lambda t: (isinstance(t, str), t),

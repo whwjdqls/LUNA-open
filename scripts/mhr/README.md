@@ -54,14 +54,34 @@ Across these 12 frames, the largest change in a frame's mean silhouette IoU was 
 | `shape`, `scale`, `hand`, `body` | 45, 28, 108, 133 | Per-frame SAM/MHR coefficients |
 | `world_rot`, `world_trans` | 3×3, 3 | Root-free OpenCV-oriented mesh to dataset world, in metres |
 | `camera_ids`, `K`, `world_to_camera` | V, V×3×3, V×4×4 | Ordered fitting cameras, rectified intrinsics and dataset extrinsics |
+| `available_camera_ids`, `selected_camera_ids`, `camera_limit` | lists, scalar | Source cameras, cameras requested for fitting, and configured limit (0 means all). Earlier records used all available cameras. |
+| `available_world_to_camera` | A×3×4 | Source extrinsics in available-camera order when a fit uses a capped subset. |
 | `cam_rot`, `pred_cam_t` | V×3×3, V×3 | Root-free mesh to each camera, in metres |
 | `factorized_vertex_max_m` | scalar | Maximum vertex replay error against the full fitted rig |
 
 The MHR layer returns centimetres. To reproduce the world-space mesh, evaluate the MHR rig using the root-free parameters, shape and 72 zeros for expression, convert to metres, flip the Y and Z axes, then apply `world_rot` and `world_trans`. Every saved frame passes a maximum replay-error threshold of 0.1 mm.
 
+### Fitting with a camera budget
+
+Pass `--max-cameras 8 --view-batch-size 8 --frame-batch-size 8 --cuda-graph-solver` for an eight-camera fit. Each timestamp retains its own pose, shape and Adam state. A four-camera capture uses all four observations. The optional camera limit defaults to using every camera. A resumed capped export reuses existing all-camera fits. Returning to the full-view setting refits capped timestamps; use a separate output directory to keep both versions.
+
+The selection uses the calibrated camera centers at each timestamp, projects them onto the rig's two principal axes, and assigns distinct cameras to equally spaced azimuths by minimum total wrapped angular distance. The first target azimuth is the lowest-ID camera's direction. This scheme was tested on surround rigs. A limited-arc or nearly collinear camera array merits separate evaluation. The NPZ stores the ordered fitting cameras, the complete physical camera inventory and the extrinsics required to reconstruct ARG poses for omitted views.
+
+The comparison below used eight timestamps in one take per dataset on shared B200s. The optimizer ran 200 steps in each fit. Time covers input preparation, SAM inference, refinement and packing. IoU compares the projected body surface with the photographed foreground. On the 16-camera rigs, both fits were scored on the same eight cameras omitted from the smaller fit.
+
+| Dataset | Fitting cameras | Seconds/frame, previous → optimized | Mean silhouette IoU, previous → optimized |
+| --- | --- | ---: | ---: |
+| 4D-DRESS | 4 → 4 | 7.42 → 3.25 | 0.7123 → 0.7122 |
+| MVHumanNet++ | 16 → 8 | 11.09 → 5.31 | 0.8512 → 0.8509 |
+| DNA-Rendering | 16 → 8 | 15.60 → 7.25 | 0.7555 → 0.7641 |
+
+On the eight MVHumanNet++ timestamps, the mean bidirectional surface distance to the provided SMPL-X mesh in world coordinates was 15.91 mm with 16 cameras and 15.93 mm with eight.
+
+On a separate 60-camera DNA frame, mean silhouette IoU on four omitted cameras was 0.7750 with all 60, 0.7581 with eight, and 0.7605 with twelve. The eight- and twelve-camera meshes differed from the full-view mesh by 17.8 and 10.4 mm, respectively, on average across corresponding vertices. For four maskless frames on a 47-camera DNA rig, the eight-view mesh differed by 8.6–11.6 mm on average per frame. These mesh differences compare fitted poses; calibrated foreground masks or source scans provide separate accuracy measurements.
+
 ### Supply poses to ARG-Avatar
 
-`camera_pose` returns the fitted geometry as CPU tensors for one physical camera ID. It works with both early and current frame records. ARG's dataset reader recognizes a factorized pose when both `cam_rot` and `cam_trans` exist. Its renderer adds `cam_trans` to `pred_cam_t`. Our latter field already contains the full camera-space translation, so the adapter supplies a zero residual and the neutral 72-channel expression used during fitting.
+`camera_pose` returns the fitted geometry as CPU tensors for one physical camera ID. It works with both early and current frame records. In capped exports it also reconstructs an omitted camera’s pose from the saved world pose and source extrinsic. ARG's dataset reader recognizes a factorized pose when both `cam_rot` and `cam_trans` exist. Its renderer adds `cam_trans` to `pred_cam_t`. Our latter field already contains the full camera-space translation, so the adapter supplies a zero residual and the neutral 72-channel expression used during fitting.
 
 ```python
 import numpy as np

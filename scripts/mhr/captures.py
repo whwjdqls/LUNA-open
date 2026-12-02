@@ -1,11 +1,11 @@
 """Read synchronized, calibrated original views. Frame IDs retain their source numbering."""
 
+import json
+import pickle
 from collections import defaultdict
 from contextlib import ExitStack
 from pathlib import Path
 from zipfile import ZipFile
-import json
-import pickle
 
 import cv2
 import h5py
@@ -36,6 +36,7 @@ class Capture(ExitStack):
         self.row = row
         self.kind = row["kind"]
         self.root = Path(row.get("path", "."))
+        self.camera_limit = None
         self.calibration = {}
         self.frames = defaultdict(dict)
 
@@ -61,6 +62,33 @@ class Capture(ExitStack):
                         child.has_mask(frame, camera) and not existing.has_mask(frame, camera)
                     ):
                         self.frames[frame][camera] = child
+
+    def extrinsic(self, frame, camera):
+        if self.kind == "union":
+            return self.frames[frame][camera].extrinsic(frame, camera)
+        return np.asarray(self.calibration[camera][1], dtype=np.float64)[:3]
+
+    def selected_cameras(self, frame):
+        cameras = sorted(self.frames[frame])
+        if self.camera_limit is None or len(cameras) <= self.camera_limit:
+            return cameras
+        extrinsics = np.stack([self.extrinsic(frame, camera) for camera in cameras])
+        centers = -np.einsum("nji,nj->ni", extrinsics[:, :, :3], extrinsics[:, :, 3])
+        # Project the calibrated camera centers onto the rig's principal plane.
+        # Choose equally spaced azimuths starting at the lowest camera ID.
+        centers -= centers.mean(0)
+        _, singular, axes = np.linalg.svd(centers, full_matrices=False)
+        if singular[1] < 1e-8:
+            raise ValueError("Camera rig has no identifiable azimuth plane")
+        projected = centers @ axes[:2].T
+        angles = np.arctan2(projected[:, 1], projected[:, 0])
+        targets = angles[0] + np.arange(self.camera_limit) * (2 * np.pi / self.camera_limit)
+        # Joint assignment also handles rigs with several elevation rings.
+        from scipy.optimize import linear_sum_assignment
+
+        distances = np.abs(np.angle(np.exp(1j * (targets[:, None] - angles))))
+        _, chosen = linear_sum_assignment(distances)
+        return sorted(cameras[i] for i in chosen)
 
     def has_mask(self, frame, camera):
         observation = self.frames[frame][camera]

@@ -133,7 +133,9 @@ def joint_errors(layer, state, K, E, target, weight):
 
 
 @torch.no_grad()
-def prepare_frame(capture, frame, estimator, nv, layer, detector, view_batch_size):
+def prepare_frame(
+    capture, frame, estimator, nv, layer, detector, view_batch_size, *, group_keypoint_prompts=False
+):
     from sam_views import SAM_FIELDS, estimate_views
     from upstream.visibility_local import compute_keypoint_visibility_raycast_gpu
     from world_root import world_init
@@ -148,11 +150,16 @@ def prepare_frame(capture, frame, estimator, nv, layer, detector, view_batch_siz
         [],
     )
     boxes, box_sources = [], []
+    predict_views = (
+        partial(estimate_views, group_keypoint_prompts=True)
+        if group_keypoint_prompts
+        else estimate_views
+    )
 
     def observe_group(observations):
         usable = (entry for entry in observations if entry[1] is not None)
         while group := list(islice(usable, view_batch_size)):
-            predictions = estimate_views(estimator, [view for _, view, _ in group])
+            predictions = predict_views(estimator, [view for _, view, _ in group])
             for (camera, (rgb, bbox, K, E), source), prediction in zip(
                 group, predictions, strict=True
             ):
@@ -227,6 +234,7 @@ def prepare_frame(capture, frame, estimator, nv, layer, detector, view_batch_siz
         is_factorized=1,
         schema_version=1,
         view_batch_size=view_batch_size,
+        group_keypoint_prompts=group_keypoint_prompts,
         cached_hand_layout=getattr(getattr(layer, "mhr_head", None), "hand_layout", None)
         is not None,
     )
@@ -296,7 +304,13 @@ def fit_frames(
     view_batch_min_cameras=1,
     view_batch_masked_camera_count=None,
     graph_solver=None,
+    group_keypoint_prompts=False,
 ):
+    prepare = (
+        partial(prepare_frame, group_keypoint_prompts=True)
+        if group_keypoint_prompts
+        else prepare_frame
+    )
     problems = []
     for frame in frames:
         cameras = (
@@ -309,7 +323,7 @@ def fit_frames(
             and all(capture.has_mask(frame, camera) for camera in cameras)
         )
         camera_batch = view_batch_size if batch_views else 1
-        problem = prepare_frame(capture, frame, estimator, nv, layer, detector, camera_batch)
+        problem = prepare(capture, frame, estimator, nv, layer, detector, camera_batch)
         if graph_solver is not None:
             problem.metadata["cuda_graph_solver"] = True
         problems.append(problem)
@@ -459,6 +473,11 @@ def main():
         type=int,
         help="Select up to this many calibrated views at evenly spaced rig azimuths",
     )
+    parser.add_argument(
+        "--group-keypoint-prompts",
+        action="store_true",
+        help="Batch SAM refinements for cameras with the same number of valid wrist/elbow prompts",
+    )
     args = parser.parse_args()
     if not (
         0 <= args.shard < args.shards
@@ -516,6 +535,7 @@ def main():
                     view_batch_min_cameras=args.view_batch_min_cameras,
                     view_batch_masked_camera_count=args.view_batch_masked_camera_count,
                     graph_solver=graph_solver,
+                    group_keypoint_prompts=args.group_keypoint_prompts,
                 )
                 for frame, saved in fit_to_storage(pending, args.frame_batch_size, run_fit):
                     if saved:

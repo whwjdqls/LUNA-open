@@ -1,12 +1,12 @@
 """Batch SAM body and hand crops while keeping keypoint refinement independent per image."""
 
+from collections import defaultdict
 from itertools import chain
 
 import numpy as np
 import torch
 from sam_3d_body.data.utils.prepare_batch import prepare_batch
 from sam_3d_body.utils import recursive_to
-
 
 # Public estimator names and their corresponding fields in the full MHR forward output.
 SAM_FIELDS = {
@@ -73,8 +73,77 @@ class _SingleCameraPasses:
         return self.model.run_keypoint_prompt(*args)
 
 
+class _PromptRequest(Exception):
+    """Return control at the released model's per-camera prompt decoder call."""
+
+
+class _GroupedCameraPasses(_SingleCameraPasses):
+    def __init__(self, model, body, left, right, refinement):
+        super().__init__(model, body, left, right)
+        self.refinement = refinement
+
+    def run_keypoint_prompt(self, batch, output, keypoints):
+        if self.refinement is None:
+            raise _PromptRequest(batch, output, keypoints)
+        expected, refined = self.refinement
+        if not torch.equal(keypoints, expected):
+            return super().run_keypoint_prompt(batch, output, keypoints)
+        output["mhr"] = refined
+        return output, keypoints
+
+
+def _refine_prompts(model, requests):
+    """Combine independent decoder inputs with equal numbers of valid prompt tokens."""
+    indices, batches, outputs, keypoints = zip(*requests, strict=True)
+    count = len(indices)
+    if count == 1:
+        batch = batches[0]
+        output = dict(outputs[0])  # Keep the original body prediction for its wrist gate.
+    else:
+        batch = {
+            key: torch.cat([row[key] for row in batches])
+            for key, value in batches[0].items()
+            if torch.is_tensor(value)
+        }
+        fields = ("pred_pose_raw", "shape", "scale", "hand", "face", "pred_cam")
+        output = {
+            "mhr": {
+                key: torch.cat([row["mhr"][key] for row in outputs])
+                for key in fields
+                if key in outputs[0]["mhr"]
+            }
+        }
+        for key in ("image_embeddings", "condition_info"):
+            output[key] = (
+                torch.cat([row[key] for row in outputs]) if outputs[0][key] is not None else None
+            )
+    model._initialize_batch(batch)
+    model.hand_batch_idx = []
+    model.body_batch_idx = list(range(count))
+    updated, _ = model.run_keypoint_prompt(batch, output, torch.cat(keypoints))
+    return [
+        (index, (prompt, _select_camera(updated["mhr"], j, count)))
+        for j, (index, prompt) in enumerate(zip(indices, keypoints, strict=True))
+    ]
+
+
+def _grouped_poses(model, count, finish_camera):
+    poses = [None] * count
+    groups = defaultdict(list)
+    for index in range(count):
+        try:
+            poses[index] = finish_camera(index)
+        except _PromptRequest as request:
+            batch, output, keypoints = request.args
+            groups[keypoints.shape[1]].append((index, batch, output, keypoints))
+    for requests in groups.values():
+        for index, refinement in _refine_prompts(model, requests):
+            poses[index] = finish_camera(index, refinement)
+    return poses
+
+
 @torch.no_grad()
-def estimate_views(estimator, views):
+def estimate_views(estimator, views, *, group_keypoint_prompts=False):
     if len(views) == 1:
         rgb, box, K, _ = views[0]
         (prediction,) = estimator.process_one_image(
@@ -105,12 +174,19 @@ def estimate_views(estimator, views):
             )
         )
     hand_results = _forward_crops(model, hands, "hand")
-    predictions = []
-    for i, ((rgb, _, _, _), batch, body) in enumerate(zip(views, bodies, body_results)):
+
+    def finish_camera(i, refinement=None):
+        rgb, batch, body = views[i][0], bodies[i], body_results[i]
         model._initialize_batch(batch)
-        cached = _SingleCameraPasses(model, body, hand_results[2 * i], hand_results[2 * i + 1])
-        # The stock routine filters invalid wrist prompts differently for one person
-        # and a batch. Retain its original single-image decisions, IK and reprojection.
+        passes = (model, body, hand_results[2 * i], hand_results[2 * i + 1])
+        cached = (
+            _GroupedCameraPasses(*passes, refinement)
+            if group_keypoint_prompts
+            else _SingleCameraPasses(*passes)
+        )
+        # The released single-camera routine retains its wrist validity decisions,
+        # inverse kinematics and reprojection. Its hand unflip always reads the
+        # original right-hand channels, including when replaying the gate.
         pose, *_ = type(model).run_inference(
             cached,
             rgb,
@@ -119,5 +195,11 @@ def estimate_views(estimator, views):
             transform_hand=estimator.transform_hand,
             thresh_wrist_angle=estimator.thresh_wrist_angle,
         )
-        predictions.append({name: pose["mhr"][field][0] for name, field in SAM_FIELDS.items()})
-    return predictions
+        return pose
+
+    poses = (
+        _grouped_poses(model, len(views), finish_camera)
+        if group_keypoint_prompts
+        else [finish_camera(i) for i in range(len(views))]
+    )
+    return [{name: pose["mhr"][field][0] for name, field in SAM_FIELDS.items()} for pose in poses]

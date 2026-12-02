@@ -79,6 +79,12 @@ On the eight MVHumanNet++ timestamps, the mean bidirectional surface distance to
 
 On a separate 60-camera DNA frame, mean silhouette IoU on four omitted cameras was 0.7750 with all 60, 0.7581 with eight, and 0.7605 with twelve. The eight- and twelve-camera meshes differed from the full-view mesh by 17.8 and 10.4 mm, respectively, on average across corresponding vertices. For four maskless frames on a 47-camera DNA rig, the eight-view mesh differed by 8.6–11.6 mm on average per frame. These mesh differences compare fitted poses; calibrated foreground masks or source scans provide separate accuracy measurements.
 
+### Batching SAM keypoint refinement
+
+With multiple cameras per SAM pass, `--group-keypoint-prompts` also batches the body decoder's wrist and elbow refinement. The released single-camera routine selects the valid keypoints for each view. Cameras with equal prompt lengths share one decoder call. Each camera keeps its own keypoint IDs, image embedding, intrinsics, previous pose, and shape. The original routine then reruns its wrist gate with the cached body and hand predictions and completes inverse kinematics. A changed gate triggers a single-camera refinement for that observation. A camera with zero valid prompts bypasses the refinement. The saved `group_keypoint_prompts` field records whether the option was enabled. Earlier records used single-camera refinement.
+
+In a paired benchmark on four timestamps per take, mean camera-preparation time fell by 25% on 4D-DRESS, 21% on MVHumanNet++ and 19% on DNA-Rendering. Final mean silhouette IoU differed by less than 0.00002 on each take. The test used all four DRESS cameras, eight of sixteen cameras for the other datasets, and 200 optimizer updates. Both methods used the same cameras. The MVHumanNet++ and DNA silhouette comparisons used the eight omitted cameras. These timings exclude the final optimizer and disk write.
+
 ### Supply poses to ARG-Avatar
 
 `camera_pose` returns the fitted geometry as CPU tensors for one physical camera ID. It works with both early and current frame records. In capped exports it also reconstructs an omitted camera’s pose from the saved world pose and source extrinsic. ARG's dataset reader recognizes a factorized pose when both `cam_rot` and `cam_trans` exist. Its renderer adds `cam_trans` to `pred_cam_t`. Our latter field already contains the full camera-space translation, so the adapter supplies a zero residual and the neutral 72-channel expression used during fitting.

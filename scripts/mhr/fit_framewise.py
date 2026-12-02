@@ -1,20 +1,21 @@
 """Fit independent calibrated MHR frames and write the factorized ARG-Avatar pose."""
 
 import argparse
-from contextlib import redirect_stdout
-from itertools import islice
 import json
 import os
-from pathlib import Path
 import sys
-from tempfile import NamedTemporaryFile
 import time
 import traceback
+from contextlib import redirect_stdout
+from dataclasses import dataclass
+from functools import partial
+from itertools import islice
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import cv2
 import numpy as np
 import torch
-
 from captures import Capture
 
 
@@ -110,11 +111,32 @@ class PersonDetector:
         return boxes.xyxy[selected : selected + 1].detach().cpu().numpy()
 
 
-def fit(capture, frame, model, estimator, nv, layer, steps, detector=None, view_batch_size=1):
-    from sam_views import estimate_views, SAM_FIELDS
-    from world_root import world_init
+@dataclass
+class FrameProblem:
+    initial: dict
+    target: torch.Tensor
+    weight: torch.Tensor
+    K: torch.Tensor
+    world_to_camera: torch.Tensor
+    initial_px: torch.Tensor
+    metadata: dict
+
+
+def joint_errors(layer, state, K, E, target, weight):
     from upstream.torch_fn import reproject_multiview
+
+    joints = layer(state, keypoints_only=True)["pred_keypoints_3d"]
+    uv, valid = reproject_multiview(joints, K, E)
+    if not valid.all():
+        raise ValueError("Reprojected joint behind camera")
+    return ((uv - target).norm(dim=-1) * weight).sum((1, 2)) / weight.sum((1, 2))
+
+
+@torch.no_grad()
+def prepare_frame(capture, frame, estimator, nv, layer, detector, view_batch_size):
+    from sam_views import SAM_FIELDS, estimate_views
     from upstream.visibility_local import compute_keypoint_visibility_raycast_gpu
+    from world_root import world_init
 
     camera_ids, params, cameras, intrinsics, targets, visibility, root_errors = (
         [],
@@ -127,7 +149,6 @@ def fit(capture, frame, model, estimator, nv, layer, steps, detector=None, view_
     )
     boxes, box_sources = [], []
 
-    @torch.no_grad()
     def observe_group(observations):
         usable = (entry for entry in observations if entry[1] is not None)
         while group := list(islice(usable, view_batch_size)):
@@ -179,9 +200,8 @@ def fit(capture, frame, model, estimator, nv, layer, steps, detector=None, view_
     if without_mask and len(params) >= 2:
         # Estimate the prompt using only simultaneous calibrated observations.
         # The extra camera supplies its own independent SAM joints to the final fit.
-        with torch.no_grad():
-            seed = nv.build_robust_initial_mhr_inputs(layer, nv.average_mhr_inputs(params), params)
-            world_vertices = layer(seed)["pred_vertices"][0].cpu().numpy()
+        seed = nv.build_robust_initial_mhr_inputs(layer, nv.average_mhr_inputs(params), params)
+        world_vertices = layer(seed)["pred_vertices"][0].cpu().numpy()
         observe_group(
             (camera, capture.view(frame, camera, world_vertices), "projected")
             for camera in without_mask
@@ -189,61 +209,90 @@ def fit(capture, frame, model, estimator, nv, layer, steps, detector=None, view_
     if len(cameras) < 2:
         raise ValueError("Fewer than two usable camera views")
     E, K, target, weight = map(torch.stack, (cameras, intrinsics, targets, visibility))
-    with torch.no_grad():
-        init = nv.build_robust_initial_mhr_inputs(layer, nv.average_mhr_inputs(params), params)
-
-    def errors(p):
-        joints = layer(p, keypoints_only=True)["pred_keypoints_3d"]
-        uv, valid = reproject_multiview(joints, K, E)
-        if not valid.all():
-            raise ValueError("Reprojected joint behind camera")
-        return ((uv - target).norm(dim=-1) * weight).sum((1, 2)) / weight.sum((1, 2))
-
-    with torch.no_grad():
-        initial_px = errors(init)
-    # Only one frame. The temporal term in the upstream sequence solver has an empty reduction.
-    variables = {
-        k: v.detach().requires_grad_(True) for k, v in nv.mhr_inputs_to_opt_params(init).items()
-    }
-    optimizer = torch.optim.Adam(variables.values(), lr=0.003)
-    camera_to_world = E.inverse()
-    for _ in range(steps):
-        optimizer.zero_grad(set_to_none=True)
-        current = nv.opt_params_to_mhr_inputs(variables)
-        joints = layer(current, keypoints_only=True)["pred_keypoints_3d"]
-        loss = nv.reprojection_error(target, weight, joints, K, camera_to_world)
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(variables.values(), float("inf"), error_if_nonfinite=True)
-        optimizer.step()
-    with torch.no_grad():
-        result = nv.opt_params_to_mhr_inputs(variables)
-        fields = pack(model.head_pose, result, E)
-        fields.update(
-            K=K,
-            world_to_camera=E,
-            reprojection_initial_px=initial_px,
-            reprojection_final_px=errors(result),
-        )
-    arrays = {k: v.detach().cpu().numpy() for k, v in fields.items()}
-    if not all(np.isfinite(x).all() for x in arrays.values()):
-        raise ValueError("Nonfinite MHR fit")
-    return dict(
-        **arrays,
+    init = nv.build_robust_initial_mhr_inputs(layer, nv.average_mhr_inputs(params), params)
+    initial_px = joint_errors(layer, init, K, E, target, weight)
+    metadata = dict(
         frame=frame,
         capture=capture.row["key"],
         camera_ids=camera_ids,
         bbox_xyxy=np.asarray(boxes),
         bbox_source=np.asarray(box_sources),
-        available_camera_ids=sorted(capture.frames[frame]),
+        available_camera_ids=available,
         root_transform_max_m=root_errors,
         has_pose=True,
         is_factorized=1,
-        iterations=steps,
         schema_version=1,
         view_batch_size=view_batch_size,
         cached_hand_layout=getattr(getattr(layer, "mhr_head", None), "hand_layout", None)
         is not None,
     )
+    # Convert each timestamp separately: the upstream converter averages shape/scale over its input.
+    return FrameProblem(
+        nv.mhr_inputs_to_opt_params(init), target, weight, K, E, initial_px, metadata
+    )
+
+
+def solve_frames(problems, nv, layer, steps):
+    variables = {
+        key: torch.cat([p.initial[key] for p in problems]).detach().requires_grad_(True)
+        for key in problems[0].initial
+    }
+    camera_to_world = [p.world_to_camera.inverse() for p in problems]
+    optimizer = torch.optim.Adam(variables.values(), lr=0.003)
+    for _ in range(steps):
+        optimizer.zero_grad(set_to_none=True)
+        current = nv.opt_params_to_mhr_inputs(variables)
+        joints = layer(current, keypoints_only=True)["pred_keypoints_3d"]
+        # Each row owns its body, hands, shape, scales and camera-weight denominator.
+        losses = [
+            nv.reprojection_error(p.target, p.weight, joints[i : i + 1], p.K, camera_to_world[i])
+            for i, p in enumerate(problems)
+        ]
+        torch.stack(losses).sum().backward()
+        torch.nn.utils.clip_grad_norm_(variables.values(), float("inf"), error_if_nonfinite=True)
+        optimizer.step()
+    with torch.no_grad():
+        return [
+            nv.opt_params_to_mhr_inputs({k: v[i : i + 1] for k, v in variables.items()})
+            for i in range(len(problems))
+        ]
+
+
+@torch.no_grad()
+def finish_frame(problem, state, model, layer, steps, batch_size):
+    fields = pack(model.head_pose, state, problem.world_to_camera)
+    fields.update(
+        K=problem.K,
+        world_to_camera=problem.world_to_camera,
+        reprojection_initial_px=problem.initial_px,
+        reprojection_final_px=joint_errors(
+            layer, state, problem.K, problem.world_to_camera, problem.target, problem.weight
+        ),
+    )
+    arrays = {k: v.detach().cpu().numpy() for k, v in fields.items()}
+    if not all(np.isfinite(x).all() for x in arrays.values()):
+        raise ValueError("Nonfinite MHR fit")
+    return dict(**arrays, **problem.metadata, iterations=steps, frame_batch_size=batch_size)
+
+
+def fit_frames(
+    capture, frames, model, estimator, nv, layer, steps, detector=None, view_batch_size=1
+):
+    problems = [
+        prepare_frame(capture, frame, estimator, nv, layer, detector, view_batch_size)
+        for frame in frames
+    ]
+    states = solve_frames(problems, nv, layer, steps)
+    return [
+        finish_frame(p, state, model, layer, steps, len(problems))
+        for p, state in zip(problems, states, strict=True)
+    ]
+
+
+def fit(capture, frame, model, estimator, nv, layer, steps, detector=None, view_batch_size=1):
+    return fit_frames(
+        capture, [frame], model, estimator, nv, layer, steps, detector, view_batch_size
+    )[0]
 
 
 def save(path, data):
@@ -255,6 +304,64 @@ def save(path, data):
             os.replace(file.name, path)
         finally:
             Path(file.name).unlink(missing_ok=True)
+
+
+def pending_frames(capture, frames, folder, steps):
+    for frame in frames:
+        stem = f"{frame:06d}" if isinstance(frame, int) else frame
+        path = folder / (stem + ".npz")
+        if path.is_file():
+            with np.load(path, allow_pickle=False) as existing:
+                if int(existing["iterations"]) != steps or int(existing["schema_version"]) != 1:
+                    raise ValueError(
+                        f"Incompatible saved fit at {path}. Select a new output directory."
+                    )
+                previous = set(existing["available_camera_ids"].tolist())
+            available = set(capture.frames[frame])
+            if previous.issuperset(available):
+                continue
+            if not previous.issubset(available):
+                raise ValueError(
+                    f"Combine all previously available cameras before extending {path}"
+                )
+        yield frame, path
+
+
+def fit_to_storage(pending, batch_size, run_fit):
+    """Publish each frame atomically; retry singleton fits if a batch cannot be solved."""
+    while group := list(islice(pending, batch_size)):
+        queue = [group]
+        while queue:
+            batch = queue.pop()
+            frames, paths = zip(*batch, strict=True)
+            started = time.monotonic()
+            try:
+                with open(os.devnull, "w") as quiet, redirect_stdout(quiet):
+                    outputs = run_fit(frames)
+            except Exception:
+                traceback.print_exc()
+                if len(batch) == 1:
+                    yield frames[0], False
+                else:
+                    print("Retrying frame batch individually", paths[0].parent, frames, flush=True)
+                    queue.extend([entry] for entry in reversed(batch))
+                continue
+
+            for frame, path, data in zip(frames, paths, outputs, strict=True):
+                try:
+                    save(path, data)
+                except Exception:
+                    traceback.print_exc()
+                    yield frame, False
+                    continue
+                print(
+                    "SAVED",
+                    path,
+                    len(data["camera_ids"]),
+                    round((time.monotonic() - started) / len(batch), 2),
+                    flush=True,
+                )
+                yield frame, True
 
 
 def main():
@@ -281,12 +388,23 @@ def main():
         default=1,
         help="Number of independent camera crops per SAM batch",
     )
+    parser.add_argument(
+        "--frame-batch-size",
+        type=int,
+        default=1,
+        help="Number of independent timestamp fits per MHR optimizer batch",
+    )
     args = parser.parse_args()
-    if not (0 <= args.shard < args.shards and args.iterations > 0 and args.view_batch_size > 0):
+    if not (
+        0 <= args.shard < args.shards
+        and args.iterations > 0
+        and args.view_batch_size > 0
+        and args.frame_batch_size > 0
+    ):
         parser.error("Invalid shard or iteration count")
     sys.path.insert(0, str(args.fitter.resolve()))
     import nvidia_core as nv
-    from sam_3d_body import build_models, SAM3DBodyEstimator
+    from sam_3d_body import SAM3DBodyEstimator, build_models
 
     cv2.setNumThreads(2)
     model, cfg = build_models.load_sam_3d_body(
@@ -308,56 +426,29 @@ def main():
                     key=lambda t: (isinstance(t, str), t),
                 )
                 print("CAPTURE", row["key"], len(eligible), flush=True)
-                for frame in eligible[: args.limit_per_capture]:
-                    stem = f"{frame:06d}" if isinstance(frame, int) else frame
-                    path = folder / (stem + ".npz")
-                    if path.is_file():
-                        with np.load(path, allow_pickle=False) as existing:
-                            if (
-                                int(existing["iterations"]) != args.iterations
-                                or int(existing["schema_version"]) != 1
-                            ):
-                                raise ValueError(
-                                    f"Incompatible saved fit at {path}. Select a new output directory."
-                                )
-                            previous = set(existing["available_camera_ids"].tolist())
-                        available = set(capture.frames[frame])
-                        if previous.issuperset(available):
-                            continue
-                        if not previous.issubset(available):
-                            raise ValueError(
-                                f"Combine all previously available cameras before extending {path}"
-                            )
-                    started = time.monotonic()
-                    try:
-                        with open(os.devnull, "w") as quiet, redirect_stdout(quiet):
-                            data = fit(
-                                capture,
-                                frame,
-                                model,
-                                estimator,
-                                nv,
-                                layer,
-                                args.iterations,
-                                detector,
-                                args.view_batch_size,
-                            )
-                        save(path, data)
+                pending = pending_frames(
+                    capture, eligible[: args.limit_per_capture], folder, args.iterations
+                )
+                run_fit = partial(
+                    fit_frames,
+                    capture,
+                    model=model,
+                    estimator=estimator,
+                    nv=nv,
+                    layer=layer,
+                    steps=args.iterations,
+                    detector=detector,
+                    view_batch_size=args.view_batch_size,
+                )
+                for frame, saved in fit_to_storage(pending, args.frame_batch_size, run_fit):
+                    if saved:
                         consecutive_errors = 0
-                        print(
-                            "SAVED",
-                            path,
-                            len(data["camera_ids"]),
-                            round(time.monotonic() - started, 2),
-                            flush=True,
-                        )
-                    except Exception:
-                        traceback.print_exc()
-                        print("FAILED frame", row["key"], frame, flush=True)
-                        failures += 1
-                        consecutive_errors += 1
-                        if consecutive_errors >= 3:
-                            raise
+                        continue
+                    print("FAILED frame", row["key"], frame, flush=True)
+                    failures += 1
+                    consecutive_errors += 1
+                    if consecutive_errors >= 3:
+                        raise RuntimeError("Three consecutive frame fitting or storage errors")
         except Exception:
             traceback.print_exc()
             print("FAILED capture", row["key"], flush=True)

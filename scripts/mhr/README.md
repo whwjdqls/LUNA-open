@@ -30,6 +30,10 @@ Use `--frame-batch-size 4` to evaluate the MHR rig for up to four timestamps tog
 
 The camera-to-world initialization composes the dataset rotation with the MHR root rotation in the rig's coordinate basis. MHR applies the extrinsic XYZ angles as `Rz(yaw) @ Ry(pitch) @ Rx(roll)`. Translation aligns the joint centroids. The fitter verifies every transformed joint against its rigidly transformed camera-space counterpart. Residuals above 0.05 mm trigger the numerical initializer, which must reproduce the joints within 2 mm. Visibility weighting and consensus initialization follow the pinned NVIDIA solver. Adam runs 200 updates with a learning rate of 0.003 on the robust multiview 2D joint reprojection objective. Each frame has its own identity and optimizer state. The output includes the per-view mean pixel errors before and after fitting. They measure agreement with the input SAM detections.
 
+During optimization, the adapter switches the ZYX pitch calculation to `atan2(-R20, norm([R00, R10]))` within eight machine epsilons of a pole. This keeps the gradient finite when FP32 rounds the sine of pitch to ±1. At exact gimbal lock it uses an equivalent rotation with roll zero. Rerun `prepare_fitter.py` to update an existing adapter.
+
+Use `--view-batch-size 4 --view-batch-min-cameras 47 --view-batch-masked-camera-count 16` to also batch fully masked 16-camera timestamps. On 12 DNA-Rendering frames from four takes, fitting time on a shared B200 averaged 22.91 seconds with single-camera passes and 15.29 seconds with four-camera passes. All 16 cameras contributed in both cases. Mean bidirectional distance to the official SMPL-X surfaces was 15.203 and 15.195 mm, respectively. Mean silhouette IoU across 192 camera-frame pairs was 0.81087 and 0.81095. These measurements cover masked 16-camera rigs.
+
 | NPZ field | Shape | Meaning |
 | --- | --- | --- |
 | `mhr_model_params`, `full_model_params` | 204 each | Native pose vector with its first six root entries zeroed, and the fitted vector with root |

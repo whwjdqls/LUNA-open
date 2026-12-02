@@ -75,3 +75,15 @@ def test_view_batch_threshold_preserves_independent_camera_sets(monkeypatch):
         (9, 4),
     ]
     assert fw.fit_frames(*args, view_batch_size=4) == [(4, 4), (7, 4), (9, 4)]
+    capture.frames[10] = list(range(16))
+    capture.frames[11] = list(range(15))
+    capture.has_mask = lambda frame, camera: (frame, camera) != (10, 15)
+    result = fw.fit_frames(
+        capture,
+        [4, 7, 9, 10, 11],
+        *args[2:],
+        view_batch_size=4,
+        view_batch_min_cameras=47,
+        view_batch_masked_camera_count=16,
+    )
+    assert result == [(4, 4), (7, 4), (9, 4), (10, 1), (11, 1)]

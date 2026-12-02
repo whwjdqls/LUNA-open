@@ -42,11 +42,22 @@ def main():
                 text.index("from pytorch3d.transforms import") : text.index("import torch\n")
             ]
             source_body = text[text.index("DEVICE = ") : text.index("def temporal_smoothness(")]
+            upstream_root = (
+                "matrix_to_euler_angles(\n"
+                '            rotation_6d_to_matrix(opt_params["global_rot_6d"]), "ZYX"\n'
+                "        )"
+            )
+            if source_body.count(upstream_root) != 1:
+                raise ValueError("Could not identify the optimizer root conversion")
+            source_body = source_body.replace(
+                upstream_root, 'matrix_to_zyx(rotation_6d_to_matrix(opt_params["global_rot_6d"]))'
+            )
             header = text[: text.index("import math")]
             output = header + "import numpy as np\nimport torch\n" + imports
             output += "from sam_3d_body.models.modules import mhr_utils\n"
             output += "from upstream.torch_fn import geman_mcclure_distance, l2_distance, reproject, reproject_multiview, se3_inv\n"
             output += "from mhr_joint_tables import install_tables\ninstall_tables(mhr_utils)\n"
+            output += "from root_rotation import matrix_to_zyx\n"
             (args.output / "nvidia_core.py").write_text(output + source_body)
         elif path.name == "visibility.py":
             # Only the GPU raycast routine is called by the fitter.

@@ -133,8 +133,38 @@ def joint_errors(layer, state, K, E, target, weight):
 
 
 @torch.no_grad()
+def predict_masked_frames(capture, cameras_by_frame, estimator, batch_size, group_keypoint_prompts):
+    """Batch image inference while routing each crop back to its source frame and camera."""
+    from sam_views import estimate_views
+
+    observed = {frame: [] for frame in cameras_by_frame}
+    crops = (
+        (frame, camera, capture.view(frame, camera))
+        for frame, cameras in cameras_by_frame.items()
+        for camera in cameras
+    )
+    usable = (entry for entry in crops if entry[2] is not None)
+    while group := list(islice(usable, batch_size)):
+        predictions = estimate_views(
+            estimator, [view for _, _, view in group], group_keypoint_prompts=group_keypoint_prompts
+        )
+        for (frame, camera, (rgb, bbox, K, E)), pred in zip(group, predictions, strict=True):
+            observed[frame].append((camera, rgb.shape[1::-1], bbox, K, E, "mask", pred, len(group)))
+    return observed
+
+
+@torch.no_grad()
 def prepare_frame(
-    capture, frame, estimator, nv, layer, detector, view_batch_size, *, group_keypoint_prompts=False
+    capture,
+    frame,
+    estimator,
+    nv,
+    layer,
+    detector,
+    view_batch_size,
+    *,
+    group_keypoint_prompts=False,
+    masked_observations=None,
 ):
     from sam_views import SAM_FIELDS, estimate_views
     from upstream.visibility_local import compute_keypoint_visibility_raycast_gpu
@@ -149,7 +179,7 @@ def prepare_frame(
         [],
         [],
     )
-    boxes, box_sources = [], []
+    boxes, box_sources, crop_batch_sizes = [], [], []
     predict_views = (
         partial(estimate_views, group_keypoint_prompts=True)
         if group_keypoint_prompts
@@ -163,9 +193,11 @@ def prepare_frame(
             for (camera, (rgb, bbox, K, E), source), prediction in zip(
                 group, predictions, strict=True
             ):
-                record(camera, rgb.shape[1::-1], bbox, gpu(K), gpu(E), source, prediction)
+                record(camera, rgb.shape[1::-1], bbox, K, E, source, prediction, len(group))
 
-    def record(camera, image_size, bbox, K, E, source, prediction):
+    def record(camera, image_size, bbox, K, E, source, prediction, crop_count):
+        K, E = gpu(K), gpu(E)
+        crop_batch_sizes.append(crop_count)
         a = {k: gpu(prediction[k]).unsqueeze(0) for k in SAM_FIELDS}
         joints = a["pred_keypoints_3d"] + a["pred_cam_t"][:, None]
         vertices = a["pred_vertices"] + a["pred_cam_t"][:, None]
@@ -188,7 +220,11 @@ def prepare_frame(
     selected = capture.selected_cameras(frame) if limit else available
     masked = [camera for camera in selected if capture.has_mask(frame, camera)]
     without_mask = [camera for camera in selected if camera not in masked]
-    observe_group((camera, capture.view(frame, camera), "mask") for camera in masked)
+    if masked_observations is None:
+        observe_group((camera, capture.view(frame, camera), "mask") for camera in masked)
+    else:
+        for observation in masked_observations:
+            record(*observation)
     if without_mask and len(params) < 2:
         detector = detector or PersonDetector(None)
         # Start around the rig; try the other observations if a detection is missing.
@@ -238,6 +274,8 @@ def prepare_frame(
         cached_hand_layout=getattr(getattr(layer, "mhr_head", None), "hand_layout", None)
         is not None,
     )
+    if masked_observations is not None:
+        metadata["sam_crop_batch_sizes"] = np.asarray(crop_batch_sizes, dtype=np.int32)
     if len(selected) < len(available):
         metadata["available_world_to_camera"] = np.stack(
             [capture.extrinsic(frame, camera) for camera in available]
@@ -305,13 +343,15 @@ def fit_frames(
     view_batch_masked_camera_count=None,
     graph_solver=None,
     group_keypoint_prompts=False,
+    sam_crop_batch_size=None,
 ):
     prepare = (
         partial(prepare_frame, group_keypoint_prompts=True)
         if group_keypoint_prompts
         else prepare_frame
     )
-    problems = []
+    frame_batches = []
+    masked_cameras = {}
     for frame in frames:
         cameras = (
             capture.selected_cameras(frame)
@@ -323,7 +363,26 @@ def fit_frames(
             and all(capture.has_mask(frame, camera) for camera in cameras)
         )
         camera_batch = view_batch_size if batch_views else 1
-        problem = prepare(capture, frame, estimator, nv, layer, detector, camera_batch)
+        frame_batches.append((frame, camera_batch))
+        if (
+            sam_crop_batch_size is not None
+            and batch_views
+            and sam_crop_batch_size > camera_batch
+            and all(capture.has_mask(frame, camera) for camera in cameras)
+        ):
+            masked_cameras[frame] = sorted(cameras)
+
+    packed = {}
+    if len(masked_cameras) > 1:
+        packed = predict_masked_frames(
+            capture, masked_cameras, estimator, sam_crop_batch_size, group_keypoint_prompts
+        )
+    problems = []
+    for frame, camera_batch in frame_batches:
+        kwargs = {"masked_observations": packed[frame]} if frame in packed else {}
+        problem = prepare(capture, frame, estimator, nv, layer, detector, camera_batch, **kwargs)
+        if kwargs:
+            problem.metadata["sam_crop_batch_limit"] = sam_crop_batch_size
         if graph_solver is not None:
             problem.metadata["cuda_graph_solver"] = True
         problems.append(problem)
@@ -478,6 +537,11 @@ def main():
         action="store_true",
         help="Batch SAM refinements for cameras with the same number of valid wrist/elbow prompts",
     )
+    parser.add_argument(
+        "--sam-crop-batch-size",
+        type=int,
+        help="Maximum SAM crops across fully masked timestamps of the same capture",
+    )
     args = parser.parse_args()
     if not (
         0 <= args.shard < args.shards
@@ -486,6 +550,7 @@ def main():
         and args.view_batch_min_cameras > 0
         and (args.view_batch_masked_camera_count is None or args.view_batch_masked_camera_count > 0)
         and (args.max_cameras is None or args.max_cameras >= 2)
+        and (args.sam_crop_batch_size is None or args.sam_crop_batch_size > 0)
         and args.frame_batch_size > 0
     ):
         parser.error("Invalid shard or iteration count")
@@ -536,6 +601,7 @@ def main():
                     view_batch_masked_camera_count=args.view_batch_masked_camera_count,
                     graph_solver=graph_solver,
                     group_keypoint_prompts=args.group_keypoint_prompts,
+                    sam_crop_batch_size=args.sam_crop_batch_size,
                 )
                 for frame, saved in fit_to_storage(pending, args.frame_batch_size, run_fit):
                     if saved:

@@ -87,3 +87,60 @@ def test_view_batch_threshold_preserves_independent_camera_sets(monkeypatch):
         view_batch_masked_camera_count=16,
     )
     assert result == [(4, 4), (7, 4), (9, 4), (10, 1), (11, 1)]
+
+
+def test_crop_batches_preserve_frame_camera_order_and_skip_invalid_masks(monkeypatch):
+    import sys
+
+    import fit_framewise as fw
+
+    def view(frame, camera):
+        if (frame, camera) == (7, 1):
+            return None
+        # Include the timestamp in the image and use varying image widths.
+        return np.full((1, camera + 1, 3), frame), [camera], camera + 20, frame + 50
+
+    calls = []
+
+    def predict(estimator, views, *, group_keypoint_prompts):
+        assert estimator == "model" and group_keypoint_prompts
+        values = [(int(rgb[0, 0, 0]), bbox[0], K, E) for rgb, bbox, K, E in views]
+        calls.append(values)
+        return values
+
+    monkeypatch.setitem(sys.modules, "sam_views", SimpleNamespace(estimate_views=predict))
+    out = fw.predict_masked_frames(
+        SimpleNamespace(view=view), {3: [1, 4], 7: [1, 2], 8: [5]}, "model", 3, True
+    )
+    assert list(out) == [3, 7, 8]
+    assert [len(c) for c in calls] == [3, 1]
+    for frame, cameras in {3: [1, 4], 7: [2], 8: [5]}.items():
+        for entry, camera in zip(out[frame], cameras, strict=True):
+            c, size, bbox, K, E, source, prediction, batch = entry
+            assert c == bbox[0] == camera and size == (camera + 1, 1) and source == "mask"
+            assert prediction == (frame, camera, K, E)
+            assert batch == (1 if frame == 8 else 3)
+
+
+def test_partial_mask_frame_keeps_original_preparation_between_packed_frames(monkeypatch):
+    import fit_framewise as fw
+
+    cap = SimpleNamespace(
+        frames={1: [4, 1], 2: [9, 3], 3: [8, 2]}, has_mask=lambda t, c: (t, c) != (2, 9)
+    )
+
+    def pack(cap, by_frame, estimator, size, prompts):
+        assert by_frame == {1: [1, 4], 3: [2, 8]} and size == 4
+        return {f: [f] for f in by_frame}
+
+    def prepare(cap, frame, est, nv, layer, detector, size, *, masked_observations=None):
+        assert masked_observations == (None if frame == 2 else [frame])
+        return SimpleNamespace(frame=frame, metadata={})
+
+    monkeypatch.setattr(fw, "predict_masked_frames", pack)
+    monkeypatch.setattr(fw, "prepare_frame", prepare)
+    monkeypatch.setattr(fw, "solve_frames", lambda problems, *args: list(range(len(problems))))
+    monkeypatch.setattr(fw, "finish_frame", lambda p, *args: (p.frame, p.metadata))
+    assert fw.fit_frames(
+        cap, [1, 2, 3, 2], None, None, None, None, 200, view_batch_size=2, sam_crop_batch_size=4
+    ) == [(1, {"sam_crop_batch_limit": 4}), (2, {}), (3, {"sam_crop_batch_limit": 4}), (2, {})]

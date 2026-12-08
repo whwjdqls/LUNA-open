@@ -101,20 +101,21 @@ class LHMImageEncoder:
 
 
 class FlowNetwork(nn.Module):
-    def __init__(self, args, layout):
+    def __init__(self, args, layout, channels=259, output_channels=None):
         super().__init__()
+        output_channels = channels if output_channels is None else output_channels
         module, _ = wan_modules(args.wan_source, args.wan_deps)
         self.sinusoid = module.sinusoidal_embedding_1d
         self.scratch = args.variant == 'scratch'
         if self.scratch:
             dim = 1024
             self.encoder = LHMImageEncoder(args.lhm_source, args.lhm_checkpoint, args.lhm_deps)
-            self.input = nn.Linear(259, dim)
+            self.input = nn.Linear(channels, dim)
             self.blocks = nn.ModuleList(module.WanAttentionBlock(dim, 4096, 16, cross_attn_norm=True)
                                         for _ in range(20))
             self.time = nn.Sequential(nn.Linear(256, dim), nn.SiLU(), nn.Linear(dim, dim))
             self.modulate = nn.Sequential(nn.SiLU(), nn.Linear(dim, dim * 6))
-            self.output = module.Head(dim, 259, (1, 1, 1))
+            self.output = module.Head(dim, output_channels, (1, 1, 1))
             freqs = torch.cat([module.rope_params(1024, d) for d in (24, 20, 20)], -1).cuda()
             nn.init.normal_(self.output.head.weight, std=.002)
             nn.init.zeros_(self.output.head.bias)
@@ -128,8 +129,10 @@ class FlowNetwork(nn.Module):
                 attach_lora(self.wan, args.rank)
                 self.wan.head.head.float()
             # Use Wan's pretrained patch projection for 192 channels and extend it for native UV features.
-            self.extra_in = nn.Linear(259 - 192, dim, bias=False)
-            self.extra_out = nn.Linear(dim, 259 - 192)
+            if min(channels, output_channels) <= 192:
+                raise ValueError("Wan UV flow needs more than 192 input channels")
+            self.extra_in = nn.Linear(channels - 192, dim, bias=False)
+            self.extra_out = nn.Linear(dim, output_channels - 192)
             nn.init.normal_(self.extra_out.weight, std=.002)
             nn.init.zeros_(self.extra_out.bias)
             freqs = self.wan.freqs
@@ -182,12 +185,18 @@ class FlowNetwork(nn.Module):
 
 
 @torch.no_grad()
-def sample(network, source, encoded, token_count, seed, steps=50):
+def sample(network, source, encoded, token_count, seed, steps=50, *, channels=259, valid=None, velocity_skip=None):
     schedule = wan_schedule(source, steps)
     generator = torch.Generator(device=encoded.device).manual_seed(seed)
-    state = torch.randn(len(encoded), token_count, 259, device=encoded.device, generator=generator)
-    for time in schedule.timesteps:
+    state = torch.randn(len(encoded), token_count, channels, device=encoded.device, generator=generator)
+    if valid is not None:
+        state *= valid
+    for index, time in enumerate(schedule.timesteps):
         velocity = network(state, encoded, time.expand(len(encoded)))
+        if velocity_skip is not None:
+            velocity += velocity_skip(state, schedule.sigmas[index].to(state.device))
+        if valid is not None:
+            velocity *= valid
         state = schedule.step(velocity, time, state, return_dict=False)[0]
     if not torch.isfinite(state).all():
         raise FloatingPointError('Nonfinite UV state in pure-noise generation')

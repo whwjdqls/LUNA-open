@@ -63,7 +63,7 @@ def render_terms(rgb, alpha, target, perceptual):
 
 
 class CaptureProtocol:
-    def __init__(self, args, cfg):
+    def setup_capture_data(self, args, cfg):
         self.args = args
         self.cfg = cfg
         self.train_settings = cfg['training']
@@ -89,6 +89,11 @@ class CaptureProtocol:
         if self.detector.identity != fixed['detector']:
             raise ValueError('Face detector differs from the established reference selector')
         self.pool = ThreadPoolExecutor(max_workers=12)
+        self.protocol_hash = protocol_hash
+        self.fixed_hash, self.front_hash = file_sha256(val_path), file_sha256(front_path)
+
+    def __init__(self, args, cfg):
+        self.setup_capture_data(args, cfg)
         self.asset = Path(cfg['assets']['smplx'])
         self.body = VertexSMPLX(self.asset, cfg['assets']['segmentation']).cuda()
         native = getattr(args, 'uv_representation', 'legacy') == 'native-islands'
@@ -110,8 +115,6 @@ class CaptureProtocol:
         self.geometry = None
         if getattr(args, 'coarse_to_fine', False) or any(self.reg_weights.values()) or getattr(args, 'geometry_monitor', False):
             self.geometry = CanonicalGeometry(self.atlas, layout, neutral[0], self.body.body.faces).cuda()
-        self.protocol_hash = protocol_hash
-        self.fixed_hash, self.front_hash = file_sha256(val_path), file_sha256(front_path)
 
     def build_perceptual(self):
         self.perceptual = build_identity_train_perceptual()

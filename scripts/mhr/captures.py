@@ -4,6 +4,7 @@ import json
 import pickle
 from collections import defaultdict
 from contextlib import ExitStack
+from functools import lru_cache
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -31,13 +32,27 @@ def decode(buffer, color):
 
 
 class Capture(ExitStack):
-    def __init__(self, row):
+    def __init__(self, row, *, cache_rectification=False):
         super().__init__()
         self.row = row
         self.kind = row["kind"]
         self.root = Path(row.get("path", "."))
         self.camera_limit = None
         self.calibration = {}
+        self.cache_rectification = cache_rectification
+        if cache_rectification:
+            calibration = self.calibration
+
+            @lru_cache(maxsize=8)
+            def maps(camera, width, height):
+                K, _, distortion = calibration[camera]
+                K = np.asarray(K, np.float64)
+                return cv2.initUndistortRectifyMap(
+                    K, distortion, None, K, (width, height), cv2.CV_16SC2
+                )
+
+            self.rectification_maps = maps
+            self.callback(maps.cache_clear)
         self.frames = defaultdict(dict)
 
     def __enter__(self):
@@ -53,7 +68,12 @@ class Capture(ExitStack):
         # Alternate exports of one take can contain different cameras or timestamps.
         self.children = []
         for source in self.row["sources"]:
-            child = self.enter_context(Capture(dict(key=self.row["key"], **source)))
+            child = self.enter_context(
+                Capture(
+                    dict(key=self.row["key"], **source),
+                    cache_rectification=self.cache_rectification,
+                )
+            )
             self.children.append(child)
             for frame, observations in child.frames.items():
                 for camera in observations:
@@ -138,7 +158,8 @@ class Capture(ExitStack):
     def open_dna(self):
         self.rgb = self.enter_context(h5py.File(self.root, "r"))
         self.ann = self.enter_context(h5py.File(self.row["annotations"], "r"))
-        calibrations = id_map(self.ann["Camera_Parameter"])
+        calibration_group = self.ann["Camera_Parameter"]
+        calibrations = id_map(calibration_group)
         packed_masks = defaultdict(dict)
         if self.row.get("mask_pack"):
             self.archive = self.enter_context(ZipFile(self.row["mask_pack"]))
@@ -147,26 +168,30 @@ class Capture(ExitStack):
                 if item.endswith(".png"):
                     camera, filename = item.split("/")
                     packed_masks[int(camera)][int(Path(filename).stem)] = item
-        masks = id_map(self.ann.get("Mask", {}))
+        mask_group = self.ann.get("Mask", {})
+        masks = id_map(mask_group)
         for group in ("Camera_5mp", "Camera_12mp"):
-            for cam, name in id_map(self.rgb.get(group, {})).items():
+            camera_group = self.rgb.get(group, {})
+            for cam, name in id_map(camera_group).items():
                 if cam not in calibrations:
                     continue
                 if (group == "Camera_12mp") != (cam >= 48):
                     raise ValueError(f"Ambiguous global camera ID {group}/{name}")
-                cg = self.ann["Camera_Parameter"][calibrations[cam]]
+                cg = calibration_group[calibrations[cam]]
                 self.calibration[cam] = (
                     cg["K"][()],
                     np.linalg.inv(cg["RT"][()]),
                     cg["D"][()].ravel(),
                 )
-                colors = self.rgb[group][name]["color"]
+                colors = camera_group[name]["color"]
+                color_prefix = colors.name + "/"
                 routes = dict(packed_masks.get(cam, {}))
                 if cam in masks:
-                    mattes = self.ann["Mask"][masks[cam]]["mask"]
-                    routes.update((f, mattes.name + "/" + k) for f, k in id_map(mattes).items())
+                    mattes = mask_group[masks[cam]]["mask"]
+                    mask_prefix = mattes.name + "/"
+                    routes.update((f, mask_prefix + k) for f, k in id_map(mattes).items())
                 for frame, image_key in id_map(colors).items():
-                    self.frames[frame][cam] = colors.name + "/" + image_key, routes.get(frame)
+                    self.frames[frame][cam] = color_prefix + image_key, routes.get(frame)
 
     def pixels(self, frame, camera):
         """Return source RGB, matte and calibrated cameras on the same rectified canvas."""
@@ -204,7 +229,10 @@ class Capture(ExitStack):
             raise ValueError("Invalid camera calibration")
         if distortion is not None and np.any(distortion):
             h, w = image.shape[:2]
-            x, y = cv2.initUndistortRectifyMap(K, distortion, None, K, (w, h), cv2.CV_16SC2)
+            if self.cache_rectification:
+                x, y = self.rectification_maps(camera, w, h)
+            else:
+                x, y = cv2.initUndistortRectifyMap(K, distortion, None, K, (w, h), cv2.CV_16SC2)
             image = cv2.remap(image, x, y, cv2.INTER_LINEAR)
             if mask is not None:
                 mask = cv2.remap(mask, x, y, cv2.INTER_NEAREST)

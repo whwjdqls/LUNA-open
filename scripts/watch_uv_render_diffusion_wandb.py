@@ -104,17 +104,20 @@ def publish(args):
         raise ValueError("Held-out references differ from the previous UV runs")
     cfg = yaml.safe_load(args.config.read_text())
     private_project(args.entity, args.project)
+    arg_target = header.get("mode") == "arg-mhr-b4-clean-map-v1"
+    name = (f"ARG UV targets · Wan2.2 full · {header['steps']}-step Euler · B{header['batch']}" if arg_target
+            else f"Teacher-free UV · Wan2.2 · {header['steps']}-step Euler · B{header['batch']}")
     run = wandb.init(
         entity=args.entity,
         project=args.project,
-        name=f"Teacher-free UV · Wan2.2 · {header['steps']}-step Euler · B{header['batch']}",
+        name=name,
         id=stable_id(output),
         group=output.parent.name,
         resume="allow",
         mode="online",
         dir=str(monitor),
         job_type="training",
-        tags=["teacher-free", "uv-diffusion", "full-wan", "trainable-decoder"],
+        tags=["arg-mhr-uv" if arg_target else "teacher-free", "uv-diffusion", "full-wan", "trainable-decoder"],
         config=dict(
             **header,
             optimizer_settings=cfg["training"],
@@ -122,7 +125,7 @@ def publish(args):
             image_encoder="frozen Wan2.2 VAE",
             solver="Euler",
             initialization="fresh CNN; pretrained Wan",
-            supervision="real multiview captures",
+            supervision="multiview ARG clean UV target and real multiview captures" if arg_target else "real multiview captures",
             fixed_gallery=list(FIXED_GALLERY),
             validation_canary="100850, first pose, four cameras",
             full_validation_every=args.full_every,

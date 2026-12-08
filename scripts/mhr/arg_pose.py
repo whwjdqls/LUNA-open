@@ -1,7 +1,62 @@
 """Read a calibrated camera's pose into ARG-Avatar's per-view tensor convention."""
 
+import gzip
+import json
+from pathlib import Path
+
 import numpy as np
 import torch
+
+
+class FramewiseFitStore:
+    """Resolve saved poses using the verified capture choices at dataset construction."""
+
+    def __init__(self, root, *, use_preferred=True):
+        self.root = Path(root)
+        self.capture_dirs = {}
+        manifest = self.root / "_provenance" / "preferred-captures.json"
+        if use_preferred and manifest.is_file():
+            config = json.loads(manifest.read_text())
+            if config["version"] != 1:
+                raise ValueError(f"Unknown MHR capture manifest version in {manifest}")
+            self.capture_dirs = {
+                key: self.root / spec["directory"] for key, spec in config["captures"].items()
+            }
+
+    def capture_path(self, capture):
+        """Return the directory that supplies this dataset's capture."""
+        capture = Path(capture)
+        return self.capture_dirs.get(capture.as_posix(), self.root / capture)
+
+    def path(self, frame):
+        """Resolve a frame relative to the fit root, or use an explicitly supplied absolute path."""
+        frame = Path(frame)
+        if frame.is_absolute():
+            return frame
+        return self.capture_path(frame.parent) / frame.name
+
+    def verified_frames(self, index_path="verified-fits.jsonl.gz"):
+        """Read a verified frame index relative to _provenance, resolving selected fits."""
+        with gzip.open(self.root / "_provenance" / index_path, "rt") as index:
+            for line in index:
+                row = json.loads(line)
+                frame = Path(row["path"])
+                if frame.parent.as_posix() in self.capture_dirs:
+                    with np.load(self.path(frame), allow_pickle=False) as fit:
+                        used = fit["camera_ids"].tolist()
+                        available = set(fit["available_camera_ids"].tolist())
+                        selected = set(fit["selected_camera_ids"].tolist()) if "selected_camera_ids" in fit else available
+                        row["camera_ids"] = used
+                        for field, value in (
+                            ("unused_camera_ids", sorted(available.difference(used))),
+                            ("intentionally_unselected_camera_ids", sorted(available - selected)),
+                            ("group_keypoint_prompts", bool(fit.get("group_keypoint_prompts", False))),
+                        ):
+                            if value:
+                                row[field] = value
+                            else:
+                                row.pop(field, None)
+                yield row
 
 
 def camera_pose(fit, camera_id):

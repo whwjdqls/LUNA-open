@@ -179,7 +179,7 @@ class AdaptiveUVHead(UVHead):
 class NativeUVHead(nn.Module):
     """Shared chart CNN and optional token-level canonical displacement head."""
 
-    def __init__(self, hidden, patch_size, *, coarse_to_fine=False, coarse_range=.135):
+    def __init__(self, hidden, patch_size, *, coarse_to_fine=False, coarse_range=.135, output_channels=14):
         super().__init__()
         self.projection = nn.Linear(hidden, 256)
         blocks = []
@@ -187,7 +187,7 @@ class NativeUVHead(nn.Module):
         for out_channels in decoder_stages(patch_size):
             blocks.append(IslandUpsample(width, out_channels))
             width = out_channels
-        self.cnn = nn.Sequential(*blocks, nn.GroupNorm(8, width), nn.SiLU(), nn.Conv2d(width, 14, 1))
+        self.cnn = nn.Sequential(*blocks, nn.GroupNorm(8, width), nn.SiLU(), nn.Conv2d(width, output_channels, 1))
         nn.init.normal_(self.cnn[-1].weight, std=0.002)
         nn.init.zeros_(self.cnn[-1].bias)
 

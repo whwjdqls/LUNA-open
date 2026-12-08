@@ -58,3 +58,29 @@ def test_unfitted_observation_uses_world_pose_and_source_calibration():
     pose = camera_pose(fit, 9)
     np.testing.assert_allclose(pose["cam_rot"], E[:, :3] @ fit["world_rot"])
     np.testing.assert_allclose(pose["pred_cam_t"], [5, 2, 2])
+
+
+def test_cached_rectification_matches_uncached_with_distortion(tmp_path):
+    import cv2
+
+    rng = np.random.default_rng(17)
+    rgb = rng.integers(0, 256, (48, 64, 3), dtype=np.uint8)
+    mask = np.zeros((48, 64), np.uint8)
+    mask[14:34, 7:37] = 255
+    for name, data in (("rgb", rgb), ("mask", mask)):
+        assert cv2.imwrite(str(tmp_path / f"{name}.png"), data)
+    cameras = [Capture({"kind": "mvh"}, cache_rectification=flag) for flag in (False, True)]
+    for cap in cameras:
+        cap.calibration[2] = (
+            np.array([[45, 0, 32], [0, 48, 24], [0, 0, 1]]),
+            np.eye(4),
+            np.array([0.1, -0.03, 0, 0, 0]),
+        )
+        for f in (0, 1):
+            cap.frames[f][2] = tmp_path / "rgb.png", tmp_path / "mask.png"
+    for f in (0, 1):
+        for a, b in zip(cameras[0].pixels(f, 2), cameras[1].pixels(f, 2), strict=True):
+            np.testing.assert_array_equal(a, b)
+    assert cameras[1].rectification_maps.cache_info().hits == 1
+    for cap in cameras:
+        cap.close()

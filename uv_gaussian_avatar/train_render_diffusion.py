@@ -405,7 +405,7 @@ def train(args):
         dist.destroy_process_group()
 
 
-def main():
+def render_diffusion_parser():
     p = argparse.ArgumentParser(description=__doc__)
     for key in ("config", "wan-source", "wan-checkpoint", "output"):
         p.add_argument("--" + key, type=Path, required=True)
@@ -440,6 +440,11 @@ def main():
         ssim_weight=0.2,
         mask_weight=0.5,
     )
+    return p
+
+
+def main():
+    p = render_diffusion_parser()
     args = p.parse_args()
     if (
         args.batch < 1

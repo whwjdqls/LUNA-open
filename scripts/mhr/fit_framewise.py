@@ -1,12 +1,17 @@
 """Fit independent calibrated MHR frames and write the factorized ARG-Avatar pose."""
 
 import argparse
+import fcntl
+import hashlib
 import json
 import os
 import sys
 import time
 import traceback
-from contextlib import redirect_stdout
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, redirect_stdout
+from copy import copy
 from dataclasses import dataclass
 from functools import partial
 from itertools import islice
@@ -91,8 +96,9 @@ class PersonDetector:
     def __init__(self, weights):
         self.weights = weights
         self.model = None
+        self.image_size = 640
 
-    def box(self, rgb):
+    def _predict(self, images):
         if self.weights is None:
             raise ValueError(
                 "This capture needs --person-detector with local person detection weights"
@@ -101,14 +107,26 @@ class PersonDetector:
             from ultralytics import YOLO
 
             self.model = YOLO(str(self.weights))
-        (prediction,) = self.model.predict(
-            rgb[:, :, ::-1], classes=[0], conf=0.35, device="cuda", verbose=False
-        )
-        boxes = prediction.boxes
-        if not len(boxes):
-            return None
-        selected = int(boxes.conf.argmax())
-        return boxes.xyxy[selected : selected + 1].detach().cpu().numpy()
+        results = self.model.predict(images, classes=[0], conf=0.35, imgsz=self.image_size,
+                                     device="cuda", verbose=False)
+        boxes = []
+        for result in results:
+            if len(result.boxes):
+                index = int(result.boxes.conf.argmax())
+                boxes.append(result.boxes.xyxy[index : index + 1].detach().cpu().numpy())
+            else:
+                boxes.append(None)
+        return boxes
+
+    def box(self, rgb):
+        box, = self._predict(rgb[:, :, ::-1])
+        return box
+
+    def boxes(self, images):
+        # YOLO uses a different letterbox for mixed image shapes in a rectangular batch.
+        if len(images) == 1 or any(im.shape != images[0].shape for im in images):
+            return [self.box(im) for im in images]
+        return self._predict([im[:, :, ::-1] for im in images])
 
 
 @dataclass
@@ -132,25 +150,82 @@ def joint_errors(layer, state, K, E, target, weight):
     return ((uv - target).norm(dim=-1) * weight).sum((1, 2)) / weight.sum((1, 2))
 
 
+def read_views(read, cameras_by_frame, workers):
+    """Decode a bounded window of views, yielding in the original frame/camera order."""
+    keys = ((frame, cam) for frame, cameras in cameras_by_frame.items() for cam in cameras)
+    if workers == 1:
+        for frame, cam in keys:
+            yield frame, cam, read(frame, cam)
+        return
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        pending = deque((f, c, pool.submit(read, f, c)) for f, c in islice(keys, workers))
+        while pending:
+            frame, cam, future = pending.popleft()
+            key = next(keys, None)
+            if key is not None:
+                pending.append((*key, pool.submit(read, *key)))
+            yield frame, cam, future.result()
+
+
+def read_masked_views(capture, cameras_by_frame, workers):
+    return read_views(capture.view, cameras_by_frame, workers)
+
+
 @torch.no_grad()
-def predict_masked_frames(capture, cameras_by_frame, estimator, batch_size, group_keypoint_prompts):
+def predict_masked_frames(
+    capture, cameras_by_frame, estimator, batch_size, group_keypoint_prompts, view_read_workers=1
+):
     """Batch image inference while routing each crop back to its source frame and camera."""
     from sam_views import estimate_views
 
     observed = {frame: [] for frame in cameras_by_frame}
-    crops = (
-        (frame, camera, capture.view(frame, camera))
-        for frame, cameras in cameras_by_frame.items()
-        for camera in cameras
-    )
-    usable = (entry for entry in crops if entry[2] is not None)
-    while group := list(islice(usable, batch_size)):
-        predictions = estimate_views(
-            estimator, [view for _, _, view in group], group_keypoint_prompts=group_keypoint_prompts
-        )
-        for (frame, camera, (rgb, bbox, K, E)), pred in zip(group, predictions, strict=True):
-            observed[frame].append((camera, rgb.shape[1::-1], bbox, K, E, "mask", pred, len(group)))
+    with closing(read_masked_views(capture, cameras_by_frame, view_read_workers)) as crops:
+        usable = (entry for entry in crops if entry[2] is not None)
+        while group := list(islice(usable, batch_size)):
+            predictions = estimate_views(
+                estimator,
+                [view for _, _, view in group],
+                group_keypoint_prompts=group_keypoint_prompts,
+            )
+            for (frame, camera, (rgb, bbox, K, E)), pred in zip(group, predictions, strict=True):
+                observed[frame].append(
+                    (camera, rgb.shape[1::-1], bbox, K, E, "mask", pred, len(group))
+                )
     return observed
+
+
+def detector_seeds(capture, frame, cameras, detector, needed, batch_size, workers):
+    """Keep the original camera priority, reading fallback views only until enough boxes exist."""
+    if batch_size < 1 or workers < 1:
+        raise ValueError("Detector batch size and reader count must be positive")
+    cameras = iter(cameras)
+    seeds = []
+    while len(seeds) < needed:
+        group = list(islice(cameras, min(batch_size, needed - len(seeds))))
+        if not group:
+            break
+        views = list(read_views(capture.pixels, {frame: group}, workers))
+        images = [pixels[0] for _, _, pixels in views]
+        boxes = detector.boxes(images) if len(images) > 1 else [detector.box(images[0])]
+        for (_, camera, (rgb, _, K, E)), box in zip(views, boxes, strict=True):
+            if box is not None:
+                seeds.append((camera, (rgb, box, K, E), "detector"))
+    return seeds
+
+
+def independent_seeds(capture, frame, cameras, detector, masked_count, batch_size, workers):
+    needed = 4 - masked_count
+    seeds = detector_seeds(capture, frame, cameras, detector, needed, batch_size, workers)
+    if masked_count + len(seeds) >= 2 or not isinstance(detector, PersonDetector):
+        return seeds, []
+    # Rescore only missed views of this timestamp. Keep the model and confidence threshold.
+    retry = copy(detector)
+    retry.image_size = 960
+    found = {camera for camera, _, _ in seeds}
+    remaining = [camera for camera in cameras if camera not in found]
+    extra = detector_seeds(capture, frame, remaining, retry, needed - len(seeds),
+                           batch_size, workers)
+    return seeds + extra, [camera for camera, _, _ in extra]
 
 
 @torch.no_grad()
@@ -165,6 +240,8 @@ def prepare_frame(
     *,
     group_keypoint_prompts=False,
     masked_observations=None,
+    rgb_seed_batch_size=1,
+    unmasked_read_workers=1,
 ):
     from sam_views import SAM_FIELDS, estimate_views
     from upstream.visibility_local import compute_keypoint_visibility_raycast_gpu
@@ -195,6 +272,29 @@ def prepare_frame(
             ):
                 record(camera, rgb.shape[1::-1], bbox, K, E, source, prediction, len(group))
 
+    def observe_seeds(candidates, high_resolution=False):
+        # Start around the rig before searching the other simultaneous views.
+        seed_indices = np.linspace(
+            0, len(candidates), min(4, len(candidates)), endpoint=False, dtype=int
+        )
+        preferred = [candidates[i] for i in seed_indices]
+        order = preferred + [c for c in candidates if c not in preferred]
+        if high_resolution:
+            retry = copy(detector)
+            retry.image_size = 1600
+            seeds = detector_seeds(
+                capture, frame, order, retry, 4 - len(params),
+                rgb_seed_batch_size, unmasked_read_workers,
+            )
+            detector_1600_cameras.extend(camera for camera, _, _ in seeds)
+        else:
+            seeds, rescored = independent_seeds(
+                capture, frame, order, detector or PersonDetector(None), len(params),
+                rgb_seed_batch_size, unmasked_read_workers,
+            )
+            higher_resolution_cameras.extend(rescored)
+        observe_group(seeds)
+
     def record(camera, image_size, bbox, K, E, source, prediction, crop_count):
         K, E = gpu(K), gpu(E)
         crop_batch_sizes.append(crop_count)
@@ -220,37 +320,41 @@ def prepare_frame(
     selected = capture.selected_cameras(frame) if limit else available
     masked = [camera for camera in selected if capture.has_mask(frame, camera)]
     without_mask = [camera for camera in selected if camera not in masked]
+    higher_resolution_cameras = []
+    detector_1600_cameras = []
     if masked_observations is None:
         observe_group((camera, capture.view(frame, camera), "mask") for camera in masked)
     else:
         for observation in masked_observations:
             record(*observation)
     if without_mask and len(params) < 2:
-        detector = detector or PersonDetector(None)
-        # Start around the rig; try the other observations if a detection is missing.
-        seed_indices = np.linspace(
-            0, len(without_mask), min(4, len(without_mask)), endpoint=False, dtype=int
-        )
-        preferred = [without_mask[i] for i in seed_indices]
-        seeds = []
-        for camera in preferred + [c for c in without_mask if c not in preferred]:
-            rgb, _, K, E = capture.pixels(frame, camera)
-            box = detector.box(rgb)
-            if box is not None:
-                seeds.append((camera, (rgb, box, K, E), "detector"))
-            if len(params) + len(seeds) >= 4:
-                break
-        observe_group(seeds)
-        without_mask = [c for c in without_mask if c not in camera_ids]
+        observe_seeds(without_mask)
+    if len(params) < 2 and len(selected) < len(available):
+        # Recover an under-observed frame using its remaining source cameras.
+        additional = [camera for camera in available if camera not in selected]
+        additional_masked = [camera for camera in additional if capture.has_mask(frame, camera)]
+        additional_rgb = [camera for camera in additional if camera not in additional_masked]
+        observe_group((camera, capture.view(frame, camera), "mask") for camera in additional_masked)
+        if additional_rgb and len(params) < 2:
+            observe_seeds(additional_rgb)
+        without_mask.extend(additional_rgb)
+        selected = available
+        limit = len(available)
+    without_mask = [camera for camera in without_mask if camera not in camera_ids]
+    if without_mask and len(params) < 2 and isinstance(detector, PersonDetector):
+        # Resolve small subjects at higher resolution using the same confidence threshold.
+        observe_seeds(without_mask, high_resolution=True)
+        without_mask = [camera for camera in without_mask if camera not in camera_ids]
     if without_mask and len(params) >= 2:
         # Estimate the prompt using only simultaneous calibrated observations.
         # The extra camera supplies its own independent SAM joints to the final fit.
         seed = nv.build_robust_initial_mhr_inputs(layer, nv.average_mhr_inputs(params), params)
         world_vertices = layer(seed)["pred_vertices"][0].cpu().numpy()
-        observe_group(
-            (camera, capture.view(frame, camera, world_vertices), "projected")
-            for camera in without_mask
-        )
+        def read_projected(t, camera):
+            return capture.view(t, camera, world_vertices)
+
+        with closing(read_views(read_projected, {frame: without_mask}, unmasked_read_workers)) as views:
+            observe_group((camera, view, "projected") for _, camera, view in views)
     if len(cameras) < 2:
         raise ValueError("Fewer than two usable camera views")
     E, K, target, weight = map(torch.stack, (cameras, intrinsics, targets, visibility))
@@ -274,6 +378,10 @@ def prepare_frame(
         cached_hand_layout=getattr(getattr(layer, "mhr_head", None), "hand_layout", None)
         is not None,
     )
+    if higher_resolution_cameras:
+        metadata["detector_960_camera_ids"] = np.asarray(higher_resolution_cameras, dtype=np.int32)
+    if detector_1600_cameras:
+        metadata["detector_1600_camera_ids"] = np.asarray(detector_1600_cameras, dtype=np.int32)
     if masked_observations is not None:
         metadata["sam_crop_batch_sizes"] = np.asarray(crop_batch_sizes, dtype=np.int32)
     if len(selected) < len(available):
@@ -344,6 +452,8 @@ def fit_frames(
     graph_solver=None,
     group_keypoint_prompts=False,
     sam_crop_batch_size=None,
+    view_read_workers=1,
+    rgb_seed_batch_size=None,
 ):
     prepare = (
         partial(prepare_frame, group_keypoint_prompts=True)
@@ -375,14 +485,28 @@ def fit_frames(
     packed = {}
     if len(masked_cameras) > 1:
         packed = predict_masked_frames(
-            capture, masked_cameras, estimator, sam_crop_batch_size, group_keypoint_prompts
+            capture,
+            masked_cameras,
+            estimator,
+            sam_crop_batch_size,
+            group_keypoint_prompts,
+            view_read_workers,
         )
     problems = []
     for frame, camera_batch in frame_batches:
         kwargs = {"masked_observations": packed[frame]} if frame in packed else {}
+        if rgb_seed_batch_size is not None and frame not in packed:
+            kwargs.update(rgb_seed_batch_size=rgb_seed_batch_size, unmasked_read_workers=view_read_workers)
         problem = prepare(capture, frame, estimator, nv, layer, detector, camera_batch, **kwargs)
-        if kwargs:
+        if frame in packed:
             problem.metadata["sam_crop_batch_limit"] = sam_crop_batch_size
+            if view_read_workers > 1:
+                problem.metadata["view_read_workers"] = view_read_workers
+        if rgb_seed_batch_size is not None and "detector" in problem.metadata.get("bbox_source", ()):
+            problem.metadata["rgb_seed_batch_size"] = rgb_seed_batch_size
+            problem.metadata["view_read_workers"] = view_read_workers
+        if getattr(capture, "cache_rectification", False):
+            problem.metadata["cache_rectification"] = True
         if graph_solver is not None:
             problem.metadata["cuda_graph_solver"] = True
         problems.append(problem)
@@ -403,7 +527,7 @@ def fit(capture, frame, model, estimator, nv, layer, steps, detector=None, view_
 
 
 def save(path, data):
-    with NamedTemporaryFile(dir=path.parent, suffix=".npz", delete=False) as file:
+    with NamedTemporaryFile(dir=path.parent, prefix=".mhr-", suffix=".partial", delete=False) as file:
         try:
             np.savez_compressed(file, **data)
             file.flush()
@@ -481,13 +605,43 @@ def fit_to_storage(pending, batch_size, run_fit):
                 yield frame, True
 
 
+def coordinated_captures(rows, lock_dir):
+    """Hold each capture through the caller's writes. Revisit busy captures on the last pass."""
+    if lock_dir is None:
+        yield from rows
+        return
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    deferred = []
+    for batch, mode in ((rows, fcntl.LOCK_EX | fcntl.LOCK_NB), (deferred, fcntl.LOCK_EX)):
+        for row in batch:
+            lock_name = hashlib.sha256(row["key"].encode()).hexdigest()
+            with (lock_dir / lock_name).open("a+b") as lock:
+                try:
+                    fcntl.flock(lock, mode)
+                except BlockingIOError:
+                    if mode == fcntl.LOCK_EX:
+                        raise
+                    deferred.append(row)
+                    continue
+                yield row
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("manifest", "output", "weights", "fitter"):
         parser.add_argument("--" + name, required=True, type=Path)
     parser.add_argument("--shard", type=int, default=0)
     parser.add_argument("--shards", type=int, default=1)
+    parser.add_argument(
+        "--capture-lock-dir",
+        type=Path,
+        help="Shared lock directory for cooperating workers writing the same set of captures",
+    )
     parser.add_argument("--limit-per-capture", type=int)
+    parser.add_argument(
+        "--rgb-seed-batch-size", type=int, choices=(1, 2, 3, 4),
+        help="Group same-size YOLO seed views and enable parallel reads on unmasked cameras",
+    )
     parser.add_argument("--iterations", type=int, default=200)
     parser.add_argument(
         "--cuda-graph-solver",
@@ -542,6 +696,17 @@ def main():
         type=int,
         help="Maximum SAM crops across fully masked timestamps of the same capture",
     )
+    parser.add_argument(
+        "--view-read-workers",
+        type=int,
+        default=1,
+        help="CPU readers for masked crop batches and for unmasked views when --rgb-seed-batch-size is set",
+    )
+    parser.add_argument(
+        "--cache-rectification",
+        action="store_true",
+        help="Reuse fixed OpenCV distortion maps within each calibrated capture",
+    )
     args = parser.parse_args()
     if not (
         0 <= args.shard < args.shards
@@ -552,6 +717,7 @@ def main():
         and (args.max_cameras is None or args.max_cameras >= 2)
         and (args.sam_crop_batch_size is None or args.sam_crop_batch_size > 0)
         and args.frame_batch_size > 0
+        and args.view_read_workers > 0
     ):
         parser.error("Invalid shard or iteration count")
     sys.path.insert(0, str(args.fitter.resolve()))
@@ -573,11 +739,12 @@ def main():
     detector = PersonDetector(args.person_detector)
     failures = 0
     consecutive_errors = 0
-    for row in json.loads(args.manifest.read_text())[args.shard :: args.shards]:
+    rows = json.loads(args.manifest.read_text())[args.shard :: args.shards]
+    for row in coordinated_captures(rows, args.capture_lock_dir):
         folder = args.output / row["key"]
         folder.mkdir(parents=True, exist_ok=True)
         try:
-            with Capture(row) as capture:
+            with Capture(row, cache_rectification=args.cache_rectification) as capture:
                 capture.camera_limit = args.max_cameras
                 eligible = sorted(
                     (t for t, cams in capture.frames.items() if len(cams) >= 2),
@@ -602,6 +769,8 @@ def main():
                     graph_solver=graph_solver,
                     group_keypoint_prompts=args.group_keypoint_prompts,
                     sam_crop_batch_size=args.sam_crop_batch_size,
+                    view_read_workers=args.view_read_workers,
+                    rgb_seed_batch_size=args.rgb_seed_batch_size,
                 )
                 for frame, saved in fit_to_storage(pending, args.frame_batch_size, run_fit):
                     if saved:

@@ -1,0 +1,31 @@
+seed: 42
+datasets: [MVHumanNet++, DNA-Rendering]
+outfits_per_dataset: 5
+reference_images: 6
+candidate_timestamps: 10
+validation_timestamps: 5
+test_timestamps: 5
+heldout_cameras: 4
+checkpoint: ARGAvatar-Final.pth
+checkpoint_sha256: 9a62fc4be38143742f7d9b572d0db43913ea8b6256668af6a7d5c38624bd45a2
+max_render_long_side: 768
+common_shape: candidate-only coordinate median of MHR shape, scale coefficients and expanded per-bone scales (model_params[127:])
+conditioning: per-observation factorized MHR pose and physical camera extrinsics
+sampling: random seed 42 across sorted indexed outfits, one motion clip per DNA outfit, official part-1 action to A-pose mapping
+temporal_sampling: randomized phase in twenty equal time bins, seeded split, uniform timestamp coverage
+views: greedy farthest camera directions from selected randomized starting camera, four evaluation cameras reserved across all timestamps
+pose_diversity: greedy farthest root-free body/hand model parameter vectors from a randomized start in each C repeat
+optimizer: Adam
+learning_rate: 0.001
+iterations: 1000
+checkpoints: [0, 100, 300, 1000]
+optimization_views: per-step uniform candidate timestamp and uniform non-evaluation camera
+regularization: none in primary run
+sensitivity_if_needed: if final normalized RMS from initialization exceeds largest within-outfit candidate pair RMS, or nonfinite optimization, evaluate the same trace with 0.1 times mean squared drift in shared candidate-channel standard deviation units
+selection: B uses minimum validation mean LPIPS; C1–C3 configuration for E uses mean validation LPIPS over all three repeats; its seed uses best validation repeat
+loss: {masked_rgb_l1: 0.8, masked_ssim_dissimilarity: 0.2, masked_vgg_lpips: 1.0, alpha_l1: 0.5}
+metrics: ARG masked full-frame PSNR and SSIM, white-composited LPIPS-VGG, threshold-0.5 silhouette IoU
+animation: released ARG held-out driving-pose routine plus MHR LBS; original model and full token/dense coarse-to-fine decoder frozen
+DNA_A_pose: six independently calibrated undistorted RGB views with offline BiRefNet-HR person mattes; official A-pose captures have no foreground masks
+
+fixed_camera_control: reuse six ordered physical camera IDs from candidate 0 at all ten timestamps; score on reserved cameras and test times
